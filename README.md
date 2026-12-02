@@ -44,13 +44,21 @@ propio.
 1. En <https://console.cloud.google.com/> crea un proyecto y activa la
    **Google Drive API**.
 2. En *Google Auth Platform* configura la pantalla de consentimiento (tipo
-   externo) y **publícala en producción**. En modo "Testing", Google caduca el
-   token de renovación a los 7 días y la subida fallaría cada semana.
+   externo), añade solo el scope `https://www.googleapis.com/auth/drive.file` y
+   **publícala en producción**. En modo "Testing", Google caduca el token de
+   renovación a los 7 días y la subida fallaría cada semana. Para poder
+   publicar, Google pide en *Branding* una página de inicio, una política de
+   privacidad y un dominio autorizado. Este repo incluye `index.md` y
+   `PRIVACY.md` para publicarlos con GitHub Pages
+   (`https://<usuario>.github.io/<repo>/`, dominio autorizado
+   `<usuario>.github.io`).
 3. Crea unas credenciales *ID de cliente OAuth* de tipo **aplicación de
    escritorio** y copia el client ID y el secreto.
-4. Ejecuta `rclone config`, crea un remoto `gdrive` de tipo `drive`, pega el
-   client ID y el secreto y elige el scope `drive.file` (solo acceso a los
-   archivos que crea la aplicación). Deja vacío `root_folder_id`.
+4. Ejecuta `rclone config`, crea un remoto (p. ej. `motion`) de tipo `drive`,
+   pega el client ID y el secreto y elige el scope `drive.file` (solo acceso a
+   los archivos que crea la aplicación). `root_folder_id` es una opción
+   avanzada: déjala vacía. Usa ese nombre en `RCLONE_REMOTE`
+   (`motion:MotionRecorder`).
 5. En una máquina sin navegador, ejecuta `rclone authorize "drive" "<token>"`
    desde otra máquina y pega el resultado.
 6. Comprueba con `./motion_recorder.py --check`.
