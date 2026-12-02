@@ -77,6 +77,9 @@ Piezas:
 - Objetivo: leer frames en gris 160x90 a 5 fps de `stream2` por pipe, calcular la
   diferencia entre frames, aplicar umbral configurable y ventana de confirmación
   contra parpadeos de luz, y cerrar el evento tras N segundos sin movimiento.
+- Hecho. `MOTION_THRESHOLD` está en ‰ de la imagen que cambia. Medido en Sala:
+  reposo 0 a 2 ‰, persona pasando 27 a 80 ‰ (umbral por defecto 8). Pendiente
+  verificar con una sombra o persiana reales.
 - Guía: modo `--debug` que imprima el nivel de movimiento para calibrar.
 - Pruebas: unitarias con frames sintéticos (estático, cambio brusco, parpadeo) y
   prueba real.

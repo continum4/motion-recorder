@@ -9,8 +9,8 @@ los sube a Google Drive con `rclone`. Sin apps ni nube de TP-Link.
 
 ## Estado
 
-Tasks 1 y 2 hechas (`--check` y buffer circular; pruebas en `tests/`). **Seguir
-por la Task 3 de `PLAN.md` y avanzar en orden.**
+Tasks 1 a 3 hechas (`--check`, buffer circular y detector; pruebas en
+`tests/`). **Seguir por la Task 4 de `PLAN.md` y avanzar en orden.**
 
 ## Decisiones ya tomadas
 
