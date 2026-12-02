@@ -1,0 +1,33 @@
+# Configuración de motion-recorder
+# Copiar a ~/.config/motion-recorder/recorder.conf y ajustar (chmod 600).
+
+# Credenciales RTSP de la cámara (cuenta de cámara creada en la app Tapo)
+CAM_USER="usuario"
+CAM_PASS="contraseña"
+CAM_PORT=554
+
+# Cámaras a grabar: "Título|IP". Al inicio solo Sala.
+CAMERAS=(
+    "Sala|192.168.1.12"
+)
+
+# Rutas RTSP: stream1 = alta resolución (se graba), stream2 = baja (se analiza)
+STREAM_MAIN="stream1"
+STREAM_DETECT="stream2"
+
+# Detección de movimiento (calibrar con --debug)
+MOTION_THRESHOLD=8     # sensibilidad: menor = más sensible
+
+# Segundos de video incluidos antes y después del movimiento
+PRE_ROLL=10
+POST_ROLL=15
+MAX_CLIP_SECONDS=120   # duración máxima de un clip
+
+# Destino en Google Drive (remoto de rclone:carpeta)
+RCLONE_REMOTE="gdrive:MotionRecorder"
+
+# Días que se conservan los clips en Drive
+RETENTION_DAYS=7
+
+# Tope de la cola local de clips pendientes de subir (MB)
+LOCAL_QUEUE_MAX_MB=2048

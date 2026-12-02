@@ -1,0 +1,13 @@
+# Configuración real y secretos
+*.conf
+!*.conf.example
+*.pass
+
+# Python
+__pycache__/
+*.pyc
+
+# Clips y temporales
+*.mp4
+*.ts
+tmp/
