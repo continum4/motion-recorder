@@ -1,0 +1,9 @@
+title: motion-recorder
+description: Graba clips de movimiento de cámaras Tapo y los sube a Google Drive con rclone.
+theme: jekyll-theme-minimal
+exclude:
+  - AGENTS.md
+  - PLAN.md
+  - tests
+  - recorder.conf.example
+  - motion_recorder.py
