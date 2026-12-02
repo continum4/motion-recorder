@@ -24,3 +24,7 @@ ni Tapo Care. Este servicio guarda los eventos de movimiento en Drive
 
 Vive fuera del repositorio, en `~/.config/motion-recorder/recorder.conf`
 (`chmod 600`). Ver `recorder.conf.example`.
+
+## Licencia
+
+MIT. Ver `LICENSE`.
