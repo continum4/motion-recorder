@@ -9,8 +9,8 @@ los sube a Google Drive con `rclone`. Sin apps ni nube de TP-Link.
 
 ## Estado
 
-Solo existe el esqueleto (README, PLAN, configuración de ejemplo). **Empezar por
-la Task 1 de `PLAN.md` y avanzar en orden.**
+Task 1 hecha (`motion_recorder.py --check`, pruebas en `tests/`). **Seguir por
+la Task 2 de `PLAN.md` y avanzar en orden.**
 
 ## Decisiones ya tomadas
 
