@@ -16,7 +16,11 @@ STREAM_MAIN="stream1"
 STREAM_DETECT="stream2"
 
 # Detección de movimiento (calibrar con --debug)
-MOTION_THRESHOLD=8     # sensibilidad: menor = más sensible
+# Sensibilidad en ‰ (milésimas) de la imagen que cambia entre frames; menor =
+# más sensible. 8 = 0,8 % de la imagen. Usar --debug para ver los valores reales.
+MOTION_THRESHOLD=8
+MOTION_CONFIRM=3       # frames con movimiento (de los últimos 2x) para abrir un evento
+MOTION_END_SECONDS=5   # segundos sin movimiento para cerrarlo
 
 # Segundos de video incluidos antes y después del movimiento
 PRE_ROLL=10

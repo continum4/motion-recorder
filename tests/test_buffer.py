@@ -113,7 +113,7 @@ class SupervisorTest(unittest.TestCase):
         g = self.crear("echo '401 Unauthorized' >&2; exit 1")
         with mock.patch.object(mr, "avisar") as aviso:
             g.ejecutar()
-        self.assertEqual(g.fallos_auth, mr.MAX_FALLOS_AUTH)
+        self.assertEqual(g.auth.n, mr.MAX_FALLOS_AUTH)
         aviso.assert_called_once()
 
     def test_la_contrasena_no_llega_al_log(self):

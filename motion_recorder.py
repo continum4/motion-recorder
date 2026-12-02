@@ -3,10 +3,12 @@
 
 Task 1: configuración, validación y comprobación (--check).
 Task 2: buffer circular de segmentos de la cámara (stream principal).
+Task 3: detector de movimiento sobre el stream de baja resolución.
 Solo biblioteca estándar; ffmpeg y rclone son programas externos.
 """
 
 import argparse
+import io
 import os
 import re
 import shutil
@@ -32,6 +34,8 @@ ESQUEMA = {
     "STREAM_MAIN": (str, "stream1"),
     "STREAM_DETECT": (str, "stream2"),
     "MOTION_THRESHOLD": (int, 8),
+    "MOTION_CONFIRM": (int, 3),
+    "MOTION_END_SECONDS": (int, 5),
     "PRE_ROLL": (int, 10),
     "POST_ROLL": (int, 15),
     "MAX_CLIP_SECONDS": (int, 120),
@@ -192,6 +196,9 @@ def validar_config(crudo):
 
     if not 1 <= cfg["CAM_PORT"] <= 65535:
         raise ConfigError("CAM_PORT debe estar entre 1 y 65535")
+    for clave in ("MOTION_THRESHOLD", "MOTION_CONFIRM", "MOTION_END_SECONDS"):
+        if cfg[clave] < 1:
+            raise ConfigError(f"{clave} debe ser al menos 1")
     if cfg["SEGMENT_SECONDS"] < 2:
         raise ConfigError("SEGMENT_SECONDS debe ser al menos 2")
     minimo = cfg["PRE_ROLL"] + 2 * cfg["SEGMENT_SECONDS"]
@@ -369,28 +376,62 @@ def es_fallo_auth(linea):
     return "401" in linea or "Unauthorized" in linea
 
 
-class GrabadorBuffer:
-    """Mantiene ffmpeg corriendo para una cámara y rota sus segmentos."""
+class ContadorAuth:
+    """Fallos de autenticación seguidos por cámara, compartidos entre procesos.
 
-    def __init__(self, titulo, ip, cfg, parar, comando=None, espera=espera_reintento,
-                 pausa_auth=PAUSA_AUTH):
+    El buffer y el detector usan las mismas credenciales: si una falla, la otra
+    no debe seguir insistiendo hasta bloquear la cámara.
+    """
+
+    def __init__(self):
+        self.n = 0
+        self._lock = threading.Lock()
+
+    def sumar(self):
+        with self._lock:
+            self.n += 1
+            return self.n
+
+    def reiniciar(self):
+        with self._lock:
+            self.n = 0
+
+
+class SupervisorFFmpeg:
+    """Mantiene un proceso ffmpeg vivo para una cámara, con reintentos."""
+
+    etiqueta = "ffmpeg"
+
+    def __init__(self, titulo, cfg, parar, comando=None, espera=espera_reintento,
+                 pausa_auth=PAUSA_AUTH, auth=None):
         self.titulo = titulo
         self.cfg = cfg
         self.parar = parar
-        self.carpeta = carpeta_buffer(titulo)
-        self.url = construir_url(cfg, ip, cfg["STREAM_MAIN"])
-        self._comando = comando or (lambda: comando_ffmpeg(cfg, self.url, self.carpeta))
+        self._comando = comando or self.comando
         self._espera = espera
         self._pausa_auth = pausa_auth
-        self.max_edad = cfg["BUFFER_SECONDS"]
-        # tope duro por si el reloj salta: buffer + margen de 3 segmentos
-        self.max_archivos = -(-cfg["BUFFER_SECONDS"] // cfg["SEGMENT_SECONDS"]) + 3
+        self.auth = auth or ContadorAuth()
         self.ultimas = deque(maxlen=20)
         self.fallos = 0
-        self.fallos_auth = 0
         self.avisado = False
-        self.sin_actividad = max(30, 3 * cfg["SEGMENT_SECONDS"])
+        self.sin_actividad = 30
+        self.stdout = subprocess.DEVNULL
 
+    # --- a implementar por cada tipo de supervisor ---
+    def comando(self):
+        raise NotImplementedError
+
+    def al_iniciar(self, proc):
+        """Se llama tras lanzar ffmpeg (p. ej. para leer su stdout)."""
+
+    def mantenimiento(self):
+        """Tarea periódica mientras ffmpeg corre (~1 s)."""
+
+    def ultima_actividad(self, inicio):
+        """Instante (time.time) del último dato útil recibido."""
+        return inicio
+
+    # --- común ---
     def log(self, mensaje):
         print(f"[{self.titulo}] {mensaje}", file=sys.stderr, flush=True)
 
@@ -411,15 +452,6 @@ class GrabadorBuffer:
             self.ultimas.append(linea)
             self.log(f"ffmpeg: {linea}")
 
-    def _ultima_actividad(self, inicio):
-        segmentos = listar_segmentos(self.carpeta)
-        if segmentos:
-            try:
-                return max(inicio, os.path.getmtime(segmentos[-1]))
-            except FileNotFoundError:
-                pass
-        return inicio
-
     def _detener(self, proc):
         if proc.poll() is None:
             proc.terminate()
@@ -434,20 +466,18 @@ class GrabadorBuffer:
         inicio = time.time()
         estado = {"auth": False}
         proc = subprocess.Popen(
-            self._comando(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE, text=True, errors="replace")
+            self._comando(), stdin=subprocess.DEVNULL, stdout=self.stdout,
+            stderr=subprocess.PIPE, text=False)
+        proc.stderr = io.TextIOWrapper(proc.stderr, errors="replace")
         lector = threading.Thread(target=self._leer_stderr, args=(proc, estado),
                                   daemon=True)
         lector.start()
-        ultima_limpieza = 0.0
         try:
+            self.al_iniciar(proc)
             while not self.parar.is_set() and proc.poll() is None:
-                ahora = time.time()
-                if ahora - ultima_limpieza >= self.cfg["SEGMENT_SECONDS"]:
-                    limpiar_segmentos(self.carpeta, self.max_edad, self.max_archivos)
-                    ultima_limpieza = ahora
-                if ahora - self._ultima_actividad(inicio) > self.sin_actividad:
-                    self.log("sin segmentos nuevos; reiniciando ffmpeg")
+                self.mantenimiento()
+                if time.time() - self.ultima_actividad(inicio) > self.sin_actividad:
+                    self.log("sin datos nuevos; reiniciando ffmpeg")
                     break
                 try:
                     proc.wait(timeout=1)
@@ -456,6 +486,9 @@ class GrabadorBuffer:
         finally:
             self._detener(proc)
             lector.join(timeout=2)
+            proc.stderr.close()
+            if proc.stdout:
+                proc.stdout.close()
         return time.time() - inicio, estado["auth"]
 
     def ejecutar(self):
@@ -468,17 +501,18 @@ class GrabadorBuffer:
             if self.parar.is_set():
                 break
             if duracion >= ESTABLE_TRAS:
-                self.fallos = self.fallos_auth = 0
+                self.fallos = 0
+                self.auth.reiniciar()
                 if self.avisado:
-                    avisar(f"[{self.titulo}] grabación restablecida")
+                    avisar(f"[{self.titulo}] {self.etiqueta} restablecido")
                     self.avisado = False
             if auth:
-                self.fallos_auth += 1
-                self.log(f"fallo de autenticación ({self.fallos_auth}/{MAX_FALLOS_AUTH})")
-                if self.fallos_auth >= MAX_FALLOS_AUTH:
+                n = self.auth.sumar()
+                self.log(f"fallo de autenticación ({n}/{MAX_FALLOS_AUTH})")
+                if n >= MAX_FALLOS_AUTH:
                     avisar(f"[{self.titulo}] la cámara rechazó usuario/contraseña "
-                           f"{MAX_FALLOS_AUTH} veces; se detiene este buffer para no "
-                           "bloquearla. Revisa CAM_USER y CAM_PASS")
+                           f"{MAX_FALLOS_AUTH} veces; se detiene el {self.etiqueta} "
+                           "para no bloquearla. Revisa CAM_USER y CAM_PASS")
                     return
                 espera = self._pausa_auth
             else:
@@ -488,21 +522,220 @@ class GrabadorBuffer:
                     avisar(f"[{self.titulo}] sin conexión con la cámara tras 3 intentos")
                     self.avisado = True
             self.log(f"ffmpeg terminó tras {duracion:.0f} s; reintento en {espera} s")
+            if self.auth.n >= MAX_FALLOS_AUTH:
+                return
             self.parar.wait(espera)
 
 
-def ejecutar_buffers(cfg, camaras):
-    """Corre un buffer por cámara hasta recibir SIGINT o SIGTERM."""
+class GrabadorBuffer(SupervisorFFmpeg):
+    """Buffer circular de segmentos de la cámara."""
+
+    etiqueta = "buffer"
+
+    def __init__(self, titulo, ip, cfg, parar, **kw):
+        super().__init__(titulo, cfg, parar, **kw)
+        self.carpeta = carpeta_buffer(titulo)
+        self.url = construir_url(cfg, ip, cfg["STREAM_MAIN"])
+        self.max_edad = cfg["BUFFER_SECONDS"]
+        # tope duro por si el reloj salta: buffer + margen de 3 segmentos
+        self.max_archivos = -(-cfg["BUFFER_SECONDS"] // cfg["SEGMENT_SECONDS"]) + 3
+        self.sin_actividad = max(30, 3 * cfg["SEGMENT_SECONDS"])
+        self._ultima_limpieza = 0.0
+
+    def comando(self):
+        return comando_ffmpeg(self.cfg, self.url, self.carpeta)
+
+    def mantenimiento(self):
+        ahora = time.time()
+        if ahora - self._ultima_limpieza >= self.cfg["SEGMENT_SECONDS"]:
+            limpiar_segmentos(self.carpeta, self.max_edad, self.max_archivos)
+            self._ultima_limpieza = ahora
+
+    def ultima_actividad(self, inicio):
+        segmentos = listar_segmentos(self.carpeta)
+        if segmentos:
+            try:
+                return max(inicio, os.path.getmtime(segmentos[-1]))
+            except FileNotFoundError:
+                pass
+        return inicio
+
+
+# ---------------------------------------------------------------------------
+# Detector de movimiento (Task 3)
+# ---------------------------------------------------------------------------
+
+ANCHO, ALTO, FPS_DETECCION = 160, 90, 5
+PIXELES = ANCHO * ALTO
+DIF_PIXEL = 25          # niveles de gris que debe cambiar un píxel para contar
+MAX_CAMBIO_LUZ = 600    # ‰: si cambia más de esto se asume un cambio de luz
+
+
+def nivel_movimiento(anterior, actual):
+    """Píxeles que cambian entre dos frames, en ‰ (milésimas del total).
+
+    Se resta el cambio medio de brillo, así un encendido de luz o el
+    autoajuste de exposición de la cámara no cuentan como movimiento.
+    """
+    difs = [a - b for a, b in zip(actual, anterior)]
+    media = sum(difs) / len(difs)
+    cambiados = sum(1 for d in difs if abs(d - media) > DIF_PIXEL)
+    return 1000 * cambiados // len(difs)
+
+
+class DetectorMovimiento:
+    """Convierte una secuencia de frames en eventos de inicio y fin.
+
+    Inicio: al menos `confirmar` frames activos dentro de una ventana de
+    2*confirmar frames (descarta destellos de un solo frame).
+    Fin: `fin_segundos` sin ningún frame activo.
+    """
+
+    def __init__(self, umbral, confirmar=3, fin_segundos=5):
+        self.umbral = umbral
+        self.confirmar = confirmar
+        self.fin_segundos = fin_segundos
+        self.reiniciar()
+
+    def reiniciar(self):
+        """Olvida el frame previo (p. ej. tras reconectar)."""
+        self.anterior = None
+        self.ventana = deque(maxlen=2 * self.confirmar)
+        self.en_evento = False
+        self.ultimo_activo = None
+
+    def procesar(self, frame, t):
+        """Devuelve (nivel, estado, eventos).
+
+        estado: 'quieto', 'activo' o 'luz'. eventos: lista de
+        ('inicio', t) o ('fin', t).
+        """
+        if len(frame) != PIXELES:
+            raise ValueError(f"frame de {len(frame)} bytes, se esperaban {PIXELES}")
+        if self.anterior is None:
+            self.anterior = frame
+            return 0, "quieto", []
+        nivel = nivel_movimiento(self.anterior, frame)
+        self.anterior = frame
+        if nivel > MAX_CAMBIO_LUZ:
+            estado = "luz"
+        elif nivel >= self.umbral:
+            estado = "activo"
+        else:
+            estado = "quieto"
+        activo = estado == "activo"
+        self.ventana.append((t, activo))
+        eventos = []
+        if not self.en_evento:
+            if sum(a for _, a in self.ventana) >= self.confirmar:
+                self.en_evento = True
+                inicio = next(ti for ti, a in self.ventana if a)
+                self.ultimo_activo = t
+                eventos.append(("inicio", inicio))
+        elif activo:
+            self.ultimo_activo = t
+        elif t - self.ultimo_activo >= self.fin_segundos:
+            self.en_evento = False
+            eventos.append(("fin", self.ultimo_activo))
+            self.ventana.clear()
+        return nivel, estado, eventos
+
+
+def comando_detector(cfg, url):
+    """ffmpeg -> frames en gris 160x90 a 5 fps por stdout (sin audio)."""
+    return [
+        "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "warning",
+        "-rtsp_transport", "tcp", "-timeout", "10000000",
+        "-i", url, "-map", "0:v:0", "-an",
+        "-vf", f"fps={FPS_DETECCION},scale={ANCHO}:{ALTO}:flags=area,format=gray",
+        "-f", "rawvideo", "-pix_fmt", "gray", "-",
+    ]
+
+
+def leer_frames(flujo):
+    """Genera frames de PIXELES bytes hasta que el flujo se cierra."""
+    while True:
+        frame = flujo.read(PIXELES)
+        if len(frame) < PIXELES:
+            return
+        yield frame
+
+
+def hora(t):
+    return time.strftime("%H:%M:%S", time.localtime(t))
+
+
+class VigiladorMovimiento(SupervisorFFmpeg):
+    """Lee stream2 por pipe y emite eventos de movimiento."""
+
+    etiqueta = "detector"
+
+    def __init__(self, titulo, ip, cfg, parar, al_evento=None, depurar=False, **kw):
+        super().__init__(titulo, cfg, parar, **kw)
+        self.url = construir_url(cfg, ip, cfg["STREAM_DETECT"])
+        self.detector = DetectorMovimiento(
+            cfg["MOTION_THRESHOLD"], cfg["MOTION_CONFIRM"], cfg["MOTION_END_SECONDS"])
+        self.al_evento = al_evento or self._evento_por_defecto
+        self.depurar = depurar
+        self.stdout = subprocess.PIPE
+        self.sin_actividad = 20
+        self._ultimo_frame = 0.0
+        self._inicio_evento = None
+
+    def comando(self):
+        return comando_detector(self.cfg, self.url)
+
+    def ultima_actividad(self, inicio):
+        return max(inicio, self._ultimo_frame)
+
+    def al_iniciar(self, proc):
+        self.detector.reiniciar()
+        threading.Thread(target=self._leer, args=(proc,), daemon=True).start()
+
+    def _leer(self, proc):
+        for frame in leer_frames(proc.stdout):
+            t = time.time()
+            self._ultimo_frame = t
+            nivel, estado, eventos = self.detector.procesar(frame, t)
+            if self.depurar:
+                barra = "#" * min(nivel // 4, 40)
+                marca = "EVENTO" if self.detector.en_evento else "      "
+                print(f"[{self.titulo}] {hora(t)} nivel={nivel:4d}‰ "
+                      f"umbral={self.detector.umbral} {estado:6s} {marca} {barra}",
+                      flush=True)
+            for tipo, ti in eventos:
+                self.al_evento(self.titulo, tipo, ti)
+
+    def _evento_por_defecto(self, titulo, tipo, t):
+        if tipo == "inicio":
+            self._inicio_evento = t
+            self.log(f"movimiento INICIO {hora(t)}")
+        else:
+            dur = t - self._inicio_evento if self._inicio_evento else 0
+            self.log(f"movimiento FIN {hora(t)} (duración {dur:.0f} s)")
+
+
+def ejecutar_servicio(cfg, camaras, buffer=True, detector=True, depurar=False):
+    """Corre buffer y/o detector por cámara hasta recibir SIGINT o SIGTERM."""
     parar = threading.Event()
     for senal in (signal.SIGINT, signal.SIGTERM):
         signal.signal(senal, lambda *_: parar.set())
     hilos = []
     for titulo, ip in camaras.items():
-        g = GrabadorBuffer(titulo, ip, cfg, parar)
-        print(f"[{titulo}] buffer en {g.carpeta}", file=sys.stderr, flush=True)
-        h = threading.Thread(target=g.ejecutar, name=titulo, daemon=True)
-        h.start()
-        hilos.append(h)
+        auth = ContadorAuth()
+        piezas = []
+        if buffer:
+            piezas.append(GrabadorBuffer(titulo, ip, cfg, parar, auth=auth))
+            print(f"[{titulo}] buffer en {piezas[-1].carpeta}", file=sys.stderr,
+                  flush=True)
+        if detector:
+            piezas.append(VigiladorMovimiento(titulo, ip, cfg, parar, auth=auth,
+                                              depurar=depurar))
+        for pieza in piezas:
+            h = threading.Thread(target=pieza.ejecutar,
+                                 name=f"{titulo}-{pieza.etiqueta}", daemon=True)
+            h.start()
+            hilos.append(h)
     while not parar.is_set() and any(h.is_alive() for h in hilos):
         parar.wait(1)
     parar.set()
@@ -552,6 +785,9 @@ def crear_parser():
                    help="limitar a una cámara de CAMERAS")
     p.add_argument("--check", action="store_true",
                    help="validar config, dependencias y respuesta RTSP")
+    p.add_argument("--debug", action="store_true",
+                   help="solo detector, imprime el nivel de movimiento de cada "
+                        "frame para calibrar MOTION_THRESHOLD")
     return p
 
 
@@ -568,7 +804,9 @@ def main(argv=None):
     except ConfigError as e:
         avisar(f"error: {e}")
         return 1
-    return ejecutar_buffers(cfg, camaras)
+    if args.debug:
+        return ejecutar_servicio(cfg, camaras, buffer=False, depurar=True)
+    return ejecutar_servicio(cfg, camaras)
 
 
 if __name__ == "__main__":
