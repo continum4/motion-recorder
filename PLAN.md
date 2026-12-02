@@ -63,6 +63,10 @@ Piezas:
 
 ### Task 2: Buffer circular de segmentos
 - Objetivo: mantener los últimos 60 a 90 s de `stream1` en segmentos de 10 s.
+- Hecho. Decisiones medidas en la cámara real: segmentos `.ts` con video
+  copiado y audio a AAC (MPEG-TS no guarda `pcm_alaw`), `-use_wallclock_as_timestamps 1`
+  (la C200 da timestamps desordenados) y segmentos de 10 a 12 s porque cortan en
+  keyframes. Tras 3 fallos de autenticación seguidos se detiene el buffer.
 - Guía: `ffmpeg -c copy -f segment` hacia `$XDG_RUNTIME_DIR/motion-recorder/`
   (tmpfs), nombres con marca de tiempo, borrado de los viejos y reinicio de
   `ffmpeg` si el stream se cae.

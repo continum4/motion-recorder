@@ -22,6 +22,10 @@ MOTION_THRESHOLD=8     # sensibilidad: menor = más sensible
 PRE_ROLL=10
 POST_ROLL=15
 MAX_CLIP_SECONDS=120   # duración máxima de un clip
+# Buffer circular en RAM (tmpfs): los segmentos duran SEGMENT_SECONDS o algo
+# más (cortan en keyframes) y se conservan BUFFER_SECONDS (>= PRE_ROLL + 2 segmentos)
+SEGMENT_SECONDS=10
+BUFFER_SECONDS=90
 
 # Destino en Google Drive (remoto de rclone:carpeta)
 RCLONE_REMOTE="gdrive:MotionRecorder"

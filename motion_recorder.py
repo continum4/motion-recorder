@@ -2,6 +2,7 @@
 """motion-recorder: graba clips cuando una cámara Tapo detecta movimiento.
 
 Task 1: configuración, validación y comprobación (--check).
+Task 2: buffer circular de segmentos de la cámara (stream principal).
 Solo biblioteca estándar; ffmpeg y rclone son programas externos.
 """
 
@@ -9,10 +10,14 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import socket
 import stat
 import subprocess
 import sys
+import threading
+import time
+from collections import deque
 from urllib.parse import quote
 
 CONFIG_POR_DEFECTO = "~/.config/motion-recorder/recorder.conf"
@@ -30,6 +35,8 @@ ESQUEMA = {
     "PRE_ROLL": (int, 10),
     "POST_ROLL": (int, 15),
     "MAX_CLIP_SECONDS": (int, 120),
+    "SEGMENT_SECONDS": (int, 10),
+    "BUFFER_SECONDS": (int, 90),
     "RCLONE_REMOTE": (str, "gdrive:MotionRecorder"),
     "RETENTION_DAYS": (int, 7),
     "LOCAL_QUEUE_MAX_MB": (int, 2048),
@@ -185,6 +192,12 @@ def validar_config(crudo):
 
     if not 1 <= cfg["CAM_PORT"] <= 65535:
         raise ConfigError("CAM_PORT debe estar entre 1 y 65535")
+    if cfg["SEGMENT_SECONDS"] < 2:
+        raise ConfigError("SEGMENT_SECONDS debe ser al menos 2")
+    minimo = cfg["PRE_ROLL"] + 2 * cfg["SEGMENT_SECONDS"]
+    if cfg["BUFFER_SECONDS"] < minimo:
+        raise ConfigError(
+            f"BUFFER_SECONDS debe ser al menos PRE_ROLL + 2 segmentos ({minimo})")
     cfg["CAMERAS"] = _parsear_camaras(cfg["CAMERAS"])
     return cfg
 
@@ -271,6 +284,234 @@ def sondear_rtsp(ip, puerto, timeout=3.0):
 
 
 # ---------------------------------------------------------------------------
+# Buffer circular de segmentos (Task 2)
+# ---------------------------------------------------------------------------
+
+EXT_SEGMENTO = ".ts"
+PAUSA_AUTH = 60          # s entre reintentos tras un fallo de autenticación
+MAX_FALLOS_AUTH = 3      # tras estos fallos seguidos se deja de reintentar
+ESPERA_MAX = 300         # s, tope de la espera creciente
+ESTABLE_TRAS = 60        # s de ejecución para considerar la conexión estable
+RUIDO_FFMPEG = ("Non-monotonic DTS",)  # avisos de la cámara, muy frecuentes
+
+
+def nombre_seguro(titulo):
+    return re.sub(r"[^A-Za-z0-9._-]", "_", titulo) or "camara"
+
+
+def carpeta_buffer(titulo):
+    """Carpeta del buffer en tmpfs ($XDG_RUNTIME_DIR), una por cámara."""
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    if not base or not os.path.isdir(base):
+        base = f"/tmp/motion-recorder-{os.getuid()}"
+    ruta = os.path.join(base, "motion-recorder", nombre_seguro(titulo))
+    os.makedirs(ruta, mode=0o700, exist_ok=True)
+    return ruta
+
+
+def comando_ffmpeg(cfg, url, carpeta):
+    """ffmpeg: video copiado, audio a AAC (MPEG-TS no admite G.711).
+
+    Los segmentos cortan en keyframes, así que duran algo más que
+    SEGMENT_SECONDS. La URL con la contraseña es visible en la lista de
+    procesos del mismo usuario mientras corre.
+    """
+    return [
+        "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "warning",
+        "-rtsp_transport", "tcp", "-timeout", "10000000",
+        # La C200 entrega timestamps desordenados; con el reloj local el audio
+        # y el video salen alineados y sin avisos repetidos.
+        "-use_wallclock_as_timestamps", "1",
+        "-i", url, "-map", "0",
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "64k",
+        "-af", "aresample=async=1:first_pts=0",
+        "-f", "segment", "-segment_time", str(cfg["SEGMENT_SECONDS"]),
+        "-segment_format", "mpegts", "-strftime", "1",
+        os.path.join(carpeta, "%Y%m%d_%H%M%S" + EXT_SEGMENTO),
+    ]
+
+
+def listar_segmentos(carpeta):
+    try:
+        nombres = [n for n in os.listdir(carpeta) if n.endswith(EXT_SEGMENTO)]
+    except FileNotFoundError:
+        return []
+    return sorted(os.path.join(carpeta, n) for n in nombres)
+
+
+def limpiar_segmentos(carpeta, max_edad, max_archivos, ahora=None):
+    """Borra segmentos más viejos que max_edad s o sobrantes sobre max_archivos."""
+    ahora = time.time() if ahora is None else ahora
+    segmentos = listar_segmentos(carpeta)
+    borrar = set(segmentos[:-max_archivos]) if max_archivos > 0 else set(segmentos)
+    for ruta in segmentos:
+        try:
+            if ahora - os.path.getmtime(ruta) > max_edad:
+                borrar.add(ruta)
+        except FileNotFoundError:
+            pass
+    borrados = 0
+    for ruta in borrar:
+        try:
+            os.remove(ruta)
+            borrados += 1
+        except FileNotFoundError:
+            pass
+    return borrados
+
+
+def espera_reintento(fallos):
+    """Espera creciente: 5, 10, 20... s hasta ESPERA_MAX."""
+    return min(5 * 2 ** max(fallos - 1, 0), ESPERA_MAX)
+
+
+def es_fallo_auth(linea):
+    return "401" in linea or "Unauthorized" in linea
+
+
+class GrabadorBuffer:
+    """Mantiene ffmpeg corriendo para una cámara y rota sus segmentos."""
+
+    def __init__(self, titulo, ip, cfg, parar, comando=None, espera=espera_reintento,
+                 pausa_auth=PAUSA_AUTH):
+        self.titulo = titulo
+        self.cfg = cfg
+        self.parar = parar
+        self.carpeta = carpeta_buffer(titulo)
+        self.url = construir_url(cfg, ip, cfg["STREAM_MAIN"])
+        self._comando = comando or (lambda: comando_ffmpeg(cfg, self.url, self.carpeta))
+        self._espera = espera
+        self._pausa_auth = pausa_auth
+        self.max_edad = cfg["BUFFER_SECONDS"]
+        # tope duro por si el reloj salta: buffer + margen de 3 segmentos
+        self.max_archivos = -(-cfg["BUFFER_SECONDS"] // cfg["SEGMENT_SECONDS"]) + 3
+        self.ultimas = deque(maxlen=20)
+        self.fallos = 0
+        self.fallos_auth = 0
+        self.avisado = False
+        self.sin_actividad = max(30, 3 * cfg["SEGMENT_SECONDS"])
+
+    def log(self, mensaje):
+        print(f"[{self.titulo}] {mensaje}", file=sys.stderr, flush=True)
+
+    def _limpiar_texto(self, texto):
+        clave = self.cfg["CAM_PASS"]
+        for variante in (clave, quote(clave, safe="")):
+            if variante:
+                texto = texto.replace(variante, "***")
+        return texto
+
+    def _leer_stderr(self, proc, estado):
+        for linea in proc.stderr:
+            linea = self._limpiar_texto(linea.rstrip())
+            if not linea or any(r in linea for r in RUIDO_FFMPEG):
+                continue
+            if es_fallo_auth(linea):
+                estado["auth"] = True
+            self.ultimas.append(linea)
+            self.log(f"ffmpeg: {linea}")
+
+    def _ultima_actividad(self, inicio):
+        segmentos = listar_segmentos(self.carpeta)
+        if segmentos:
+            try:
+                return max(inicio, os.path.getmtime(segmentos[-1]))
+            except FileNotFoundError:
+                pass
+        return inicio
+
+    def _detener(self, proc):
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+    def _ejecutar_una_vez(self):
+        """Lanza ffmpeg y espera a que termine. Devuelve (segundos, auth_fallo)."""
+        inicio = time.time()
+        estado = {"auth": False}
+        proc = subprocess.Popen(
+            self._comando(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE, text=True, errors="replace")
+        lector = threading.Thread(target=self._leer_stderr, args=(proc, estado),
+                                  daemon=True)
+        lector.start()
+        ultima_limpieza = 0.0
+        try:
+            while not self.parar.is_set() and proc.poll() is None:
+                ahora = time.time()
+                if ahora - ultima_limpieza >= self.cfg["SEGMENT_SECONDS"]:
+                    limpiar_segmentos(self.carpeta, self.max_edad, self.max_archivos)
+                    ultima_limpieza = ahora
+                if ahora - self._ultima_actividad(inicio) > self.sin_actividad:
+                    self.log("sin segmentos nuevos; reiniciando ffmpeg")
+                    break
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            self._detener(proc)
+            lector.join(timeout=2)
+        return time.time() - inicio, estado["auth"]
+
+    def ejecutar(self):
+        while not self.parar.is_set():
+            try:
+                duracion, auth = self._ejecutar_una_vez()
+            except OSError as e:
+                avisar(f"[{self.titulo}] no se pudo lanzar ffmpeg: {e.strerror}")
+                return
+            if self.parar.is_set():
+                break
+            if duracion >= ESTABLE_TRAS:
+                self.fallos = self.fallos_auth = 0
+                if self.avisado:
+                    avisar(f"[{self.titulo}] grabación restablecida")
+                    self.avisado = False
+            if auth:
+                self.fallos_auth += 1
+                self.log(f"fallo de autenticación ({self.fallos_auth}/{MAX_FALLOS_AUTH})")
+                if self.fallos_auth >= MAX_FALLOS_AUTH:
+                    avisar(f"[{self.titulo}] la cámara rechazó usuario/contraseña "
+                           f"{MAX_FALLOS_AUTH} veces; se detiene este buffer para no "
+                           "bloquearla. Revisa CAM_USER y CAM_PASS")
+                    return
+                espera = self._pausa_auth
+            else:
+                self.fallos += 1
+                espera = self._espera(self.fallos)
+                if self.fallos == 3 and not self.avisado:
+                    avisar(f"[{self.titulo}] sin conexión con la cámara tras 3 intentos")
+                    self.avisado = True
+            self.log(f"ffmpeg terminó tras {duracion:.0f} s; reintento en {espera} s")
+            self.parar.wait(espera)
+
+
+def ejecutar_buffers(cfg, camaras):
+    """Corre un buffer por cámara hasta recibir SIGINT o SIGTERM."""
+    parar = threading.Event()
+    for senal in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(senal, lambda *_: parar.set())
+    hilos = []
+    for titulo, ip in camaras.items():
+        g = GrabadorBuffer(titulo, ip, cfg, parar)
+        print(f"[{titulo}] buffer en {g.carpeta}", file=sys.stderr, flush=True)
+        h = threading.Thread(target=g.ejecutar, name=titulo, daemon=True)
+        h.start()
+        hilos.append(h)
+    while not parar.is_set() and any(h.is_alive() for h in hilos):
+        parar.wait(1)
+    parar.set()
+    for h in hilos:
+        h.join(timeout=10)
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Comandos
 # ---------------------------------------------------------------------------
 
@@ -327,9 +568,7 @@ def main(argv=None):
     except ConfigError as e:
         avisar(f"error: {e}")
         return 1
-    print("Configuración válida. Aún no hay nada más implementado "
-          "(usa --check).")
-    return 0
+    return ejecutar_buffers(cfg, camaras)
 
 
 if __name__ == "__main__":

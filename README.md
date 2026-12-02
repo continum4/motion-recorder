@@ -3,7 +3,7 @@
 Graba clips de video (con audio) cuando una cámara Tapo detecta movimiento y
 los sube a Google Drive con `rclone`. No usa la app ni la nube de TP-Link.
 
-**Estado: Task 1 hecha (config y `--check`); el resto está planificado.** Ver `PLAN.md` para el diseño y las
+**Estado: Tasks 1 y 2 hechas (config, `--check` y buffer circular); el resto está planificado.** Ver `PLAN.md` para el diseño y las
 tareas, y `AGENTS.md` para el contexto de trabajo.
 
 ## Por qué existe

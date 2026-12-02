@@ -9,8 +9,8 @@ los sube a Google Drive con `rclone`. Sin apps ni nube de TP-Link.
 
 ## Estado
 
-Task 1 hecha (`motion_recorder.py --check`, pruebas en `tests/`). **Seguir por
-la Task 2 de `PLAN.md` y avanzar en orden.**
+Tasks 1 y 2 hechas (`--check` y buffer circular; pruebas en `tests/`). **Seguir
+por la Task 3 de `PLAN.md` y avanzar en orden.**
 
 ## Decisiones ya tomadas
 
@@ -20,8 +20,8 @@ la Task 2 de `PLAN.md` y avanzar en orden.**
   Debe poder extenderse a las 4 cámaras y a una mini PC sin rehacer nada.
 - Detección por software sobre `stream2` (baja resolución). Más adelante se
   puede evaluar usar eventos de la cámara (ONVIF o pytapo).
-- Clips con audio. El audio G.711 de la C200 no cabe en MP4: se pasa a AAC y el
-  video se copia sin recodificar. El micrófono debe estar activo en la app Tapo.
+- Clips con audio. El audio G.711 de la C200 no cabe en MP4 ni en MPEG-TS (se
+  pierde): el buffer ya lo pasa a AAC y el video se copia sin recodificar. El micrófono debe estar activo en la app Tapo.
 - Retención de 7 días en Drive (plan de 200 GB).
 - Corre primero en la PC del usuario (KDE) y luego quizá en una mini PC.
 
