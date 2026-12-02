@@ -4,6 +4,7 @@
 Task 1: configuración, validación y comprobación (--check).
 Task 2: buffer circular de segmentos de la cámara (stream principal).
 Task 3: detector de movimiento sobre el stream de baja resolución.
+Task 4: armado de clips (pre-roll + evento + post-roll) a partir del buffer.
 Solo biblioteca estándar; ffmpeg y rclone son programas externos.
 """
 
@@ -40,7 +41,8 @@ ESQUEMA = {
     "POST_ROLL": (int, 15),
     "MAX_CLIP_SECONDS": (int, 120),
     "SEGMENT_SECONDS": (int, 10),
-    "BUFFER_SECONDS": (int, 90),
+    "BUFFER_SECONDS": (int, 180),
+    "CLIPS_DIR": (str, "~/.local/share/motion-recorder/clips"),
     "RCLONE_REMOTE": (str, "gdrive:MotionRecorder"),
     "RETENTION_DAYS": (int, 7),
     "LOCAL_QUEUE_MAX_MB": (int, 2048),
@@ -201,10 +203,14 @@ def validar_config(crudo):
             raise ConfigError(f"{clave} debe ser al menos 1")
     if cfg["SEGMENT_SECONDS"] < 2:
         raise ConfigError("SEGMENT_SECONDS debe ser al menos 2")
-    minimo = cfg["PRE_ROLL"] + 2 * cfg["SEGMENT_SECONDS"]
+    if cfg["MAX_CLIP_SECONDS"] <= cfg["PRE_ROLL"] + cfg["POST_ROLL"]:
+        raise ConfigError("MAX_CLIP_SECONDS debe ser mayor que PRE_ROLL + POST_ROLL")
+    # Un clip largo se arma cuando ya pasó su duración máxima más la espera de
+    # cierre de segmentos: el buffer debe seguir conservando su inicio.
+    minimo = cfg["MAX_CLIP_SECONDS"] + 3 * cfg["SEGMENT_SECONDS"]
     if cfg["BUFFER_SECONDS"] < minimo:
         raise ConfigError(
-            f"BUFFER_SECONDS debe ser al menos PRE_ROLL + 2 segmentos ({minimo})")
+            f"BUFFER_SECONDS debe ser al menos MAX_CLIP_SECONDS + 3 segmentos ({minimo})")
     cfg["CAMERAS"] = _parsear_camaras(cfg["CAMERAS"])
     return cfg
 
@@ -715,6 +721,180 @@ class VigiladorMovimiento(SupervisorFFmpeg):
             self.log(f"movimiento FIN {hora(t)} (duración {dur:.0f} s)")
 
 
+# ---------------------------------------------------------------------------
+# Armado de clips (Task 4)
+# ---------------------------------------------------------------------------
+
+FORMATO_SEGMENTO = "%Y%m%d_%H%M%S"
+
+
+def tiempo_de_segmento(ruta):
+    """Hora de inicio de un segmento, a partir de su nombre (hora local)."""
+    nombre = os.path.basename(ruta)[:-len(EXT_SEGMENTO)]
+    try:
+        return time.mktime(time.strptime(nombre, FORMATO_SEGMENTO))
+    except ValueError:
+        return None
+
+
+def seleccionar_segmentos(carpeta, desde, hasta):
+    """Segmentos del buffer que cubren [desde, hasta] (segundos epoch).
+
+    Un segmento termina donde empieza el siguiente; el último, en su mtime.
+    """
+    ruta_t = [(r, tiempo_de_segmento(r)) for r in listar_segmentos(carpeta)]
+    ruta_t = [(r, t) for r, t in ruta_t if t is not None]
+    elegidos = []
+    for i, (ruta, inicio) in enumerate(ruta_t):
+        if i + 1 < len(ruta_t):
+            fin = ruta_t[i + 1][1]
+        else:
+            try:
+                fin = os.path.getmtime(ruta)
+            except FileNotFoundError:
+                continue
+        if fin > desde and inicio < hasta:
+            elegidos.append(ruta)
+    return elegidos
+
+
+def _linea_concat(ruta):
+    return "file '" + ruta.replace("'", "'\\''") + "'\n"
+
+
+def nombre_clip(titulo, desde):
+    return f"{nombre_seguro(titulo)}_{time.strftime(FORMATO_SEGMENTO, time.localtime(desde))}.mp4"
+
+
+def armar_clip(titulo, carpeta, desde, hasta, destino, ffmpeg="ffmpeg"):
+    """Une los segmentos con ffmpeg (copia de video y audio) y devuelve la ruta.
+
+    Escribe a un archivo `.part` y lo renombra al terminar, para que nadie vea
+    un clip a medias. Devuelve None si no hay segmentos o ffmpeg falla.
+    """
+    segmentos = seleccionar_segmentos(carpeta, desde, hasta)
+    if not segmentos:
+        print(f"[{titulo}] clip omitido: el buffer no tiene segmentos de "
+              f"{hora(desde)} a {hora(hasta)}", file=sys.stderr, flush=True)
+        return None
+    os.makedirs(destino, mode=0o700, exist_ok=True)
+    final = os.path.join(destino, nombre_clip(titulo, desde))
+    base, ext = os.path.splitext(final)
+    n = 1
+    while os.path.exists(final):
+        final = f"{base}_{n}{ext}"
+        n += 1
+    parcial = final + ".part"
+    lista = final + ".lista"
+    try:
+        with open(lista, "w", encoding="utf-8") as f:
+            f.writelines(_linea_concat(r) for r in segmentos)
+        r = subprocess.run(
+            [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+             "-f", "concat", "-safe", "0", "-i", lista, "-map", "0", "-c", "copy",
+             "-movflags", "+faststart", "-f", "mp4", parcial],
+            capture_output=True, text=True, timeout=300)
+        if r.returncode != 0:
+            print(f"[{titulo}] ffmpeg no pudo armar el clip: "
+                  f"{r.stderr.strip()[-300:]}", file=sys.stderr, flush=True)
+            return None
+        os.replace(parcial, final)
+        return final
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"[{titulo}] no se pudo armar el clip: {e}", file=sys.stderr, flush=True)
+        return None
+    finally:
+        for tmp in (lista, parcial):
+            try:
+                os.remove(tmp)
+            except FileNotFoundError:
+                pass
+
+
+class PlanificadorClips:
+    """Decide qué ventanas de tiempo se convierten en clips.
+
+    Cada evento de movimiento abre una ventana [inicio - pre, fin + post].
+    Si el siguiente evento empieza antes de que termine esa ventana, se fusionan.
+    Una ventana se entrega `margen` segundos después de su final, para que los
+    segmentos que la cubren ya estén cerrados. Si supera `maximo` se trocea.
+    """
+
+    def __init__(self, pre, post, maximo, margen):
+        self.pre, self.post, self.maximo, self.margen = pre, post, maximo, margen
+        self._lock = threading.Lock()
+        self._actual = None      # {"desde", "fin", "activo"}
+        self._pendientes = []    # ventanas cerradas a la espera de su margen
+
+    def evento(self, tipo, t):
+        with self._lock:
+            a = self._actual
+            if tipo == "inicio":
+                if a is None:
+                    self._actual = {"desde": t - self.pre, "fin": None, "activo": True}
+                elif a["activo"]:
+                    return
+                elif t - self.pre <= a["fin"] + self.post:
+                    a["activo"], a["fin"] = True, None          # fusión
+                else:
+                    self._pendientes.append((a["desde"], a["fin"] + self.post))
+                    self._actual = {"desde": t - self.pre, "fin": None, "activo": True}
+            elif a is not None and a["activo"]:
+                a["fin"], a["activo"] = t, False
+
+    def _trocear(self, desde, hasta):
+        piezas = []
+        while hasta - desde > self.maximo:
+            piezas.append((desde, desde + self.maximo))
+            desde += self.maximo
+        piezas.append((desde, hasta))
+        return piezas
+
+    def listos(self, ahora):
+        """Ventanas (desde, hasta) que ya se pueden armar."""
+        salida = []
+        with self._lock:
+            quedan = []
+            for desde, hasta in self._pendientes:
+                if ahora >= hasta + self.margen:
+                    salida += self._trocear(desde, hasta)
+                else:
+                    quedan.append((desde, hasta))
+            self._pendientes = quedan
+            a = self._actual
+            if a is not None:
+                if a["activo"]:
+                    while ahora >= a["desde"] + self.maximo + self.margen:
+                        salida.append((a["desde"], a["desde"] + self.maximo))
+                        a["desde"] += self.maximo
+                else:
+                    hasta = a["fin"] + self.post
+                    if ahora >= hasta + self.margen:
+                        salida += self._trocear(a["desde"], hasta)
+                        self._actual = None
+        return salida
+
+
+class ArmadorClips(threading.Thread):
+    """Hilo que arma los clips cuando el planificador los da por listos."""
+
+    def __init__(self, titulo, cfg, carpeta, planificador, parar, armar=armar_clip):
+        super().__init__(name=f"{titulo}-clips", daemon=True)
+        self.titulo, self.carpeta = titulo, carpeta
+        self.destino = os.path.expanduser(cfg["CLIPS_DIR"])
+        self.planificador, self.parar, self._armar = planificador, parar, armar
+
+    def run(self):
+        while not self.parar.wait(1):
+            for desde, hasta in self.planificador.listos(time.time()):
+                ruta = self._armar(self.titulo, self.carpeta, desde, hasta, self.destino)
+                if ruta:
+                    mb = os.path.getsize(ruta) / 1e6
+                    print(f"[{self.titulo}] clip guardado: {ruta} "
+                          f"({hasta - desde:.0f} s, {mb:.1f} MB)", file=sys.stderr,
+                          flush=True)
+
+
 def ejecutar_servicio(cfg, camaras, buffer=True, detector=True, depurar=False):
     """Corre buffer y/o detector por cámara hasta recibir SIGINT o SIGTERM."""
     parar = threading.Event()
@@ -729,8 +909,22 @@ def ejecutar_servicio(cfg, camaras, buffer=True, detector=True, depurar=False):
             print(f"[{titulo}] buffer en {piezas[-1].carpeta}", file=sys.stderr,
                   flush=True)
         if detector:
-            piezas.append(VigiladorMovimiento(titulo, ip, cfg, parar, auth=auth,
-                                              depurar=depurar))
+            vigilador = VigiladorMovimiento(titulo, ip, cfg, parar, auth=auth,
+                                            depurar=depurar)
+            piezas.append(vigilador)
+            if buffer and not depurar:
+                plan = PlanificadorClips(cfg["PRE_ROLL"], cfg["POST_ROLL"],
+                                         cfg["MAX_CLIP_SECONDS"],
+                                         2 * cfg["SEGMENT_SECONDS"])
+
+                def al_evento(tit, tipo, t, v=vigilador, plan=plan):
+                    v._evento_por_defecto(tit, tipo, t)
+                    plan.evento(tipo, t)
+
+                vigilador.al_evento = al_evento
+                armador = ArmadorClips(titulo, cfg, piezas[0].carpeta, plan, parar)
+                armador.start()
+                hilos.append(armador)
         for pieza in piezas:
             h = threading.Thread(target=pieza.ejecutar,
                                  name=f"{titulo}-{pieza.etiqueta}", daemon=True)

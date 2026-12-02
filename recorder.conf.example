@@ -27,9 +27,12 @@ PRE_ROLL=10
 POST_ROLL=15
 MAX_CLIP_SECONDS=120   # duración máxima de un clip
 # Buffer circular en RAM (tmpfs): los segmentos duran SEGMENT_SECONDS o algo
-# más (cortan en keyframes) y se conservan BUFFER_SECONDS (>= PRE_ROLL + 2 segmentos)
+# más (cortan en keyframes) y se conservan BUFFER_SECONDS (mínimo
+# MAX_CLIP_SECONDS + 3 segmentos, para poder armar clips largos)
 SEGMENT_SECONDS=10
-BUFFER_SECONDS=90
+BUFFER_SECONDS=180
+# Carpeta local donde se guardan los clips terminados
+CLIPS_DIR="~/.local/share/motion-recorder/clips"
 
 # Destino en Google Drive (remoto de rclone:carpeta)
 RCLONE_REMOTE="gdrive:MotionRecorder"

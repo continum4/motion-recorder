@@ -89,6 +89,12 @@ Piezas:
 ### Task 4: Armado del clip con audio
 - Objetivo: elegir los segmentos que cubren pre-roll, evento y post-roll y unirlos
   con `ffmpeg -f concat`, copiando el video y pasando el audio a AAC.
+- Hecho. Los clips quedan en `CLIPS_DIR` (por defecto
+  `~/.local/share/motion-recorder/clips`), escritos como `.part` y renombrados al
+  terminar. Se copian segmentos completos, así que un clip dura hasta ~12 s más
+  por cada extremo que la ventana pedida. `BUFFER_SECONDS` debe ser al menos
+  `MAX_CLIP_SECONDS + 3 segmentos` (por defecto 180 s, unos 25 a 30 MB de RAM).
+  Al parar el servicio se pierde el evento que esté en curso.
 - Guía: `-movflags +faststart`, nombre `Sala_YYYYmmdd_HHMMSS.mp4`, duración
   máxima y fusión de eventos seguidos.
 - Pruebas: reproducible con audio y video sincronizados, incluye los segundos
