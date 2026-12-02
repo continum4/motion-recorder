@@ -5,6 +5,7 @@ Task 1: configuración, validación y comprobación (--check).
 Task 2: buffer circular de segmentos de la cámara (stream principal).
 Task 3: detector de movimiento sobre el stream de baja resolución.
 Task 4: armado de clips (pre-roll + evento + post-roll) a partir del buffer.
+Task 5: cola local y subida a Google Drive con rclone.
 Solo biblioteca estándar; ffmpeg y rclone son programas externos.
 """
 
@@ -211,8 +212,29 @@ def validar_config(crudo):
     if cfg["BUFFER_SECONDS"] < minimo:
         raise ConfigError(
             f"BUFFER_SECONDS debe ser al menos MAX_CLIP_SECONDS + 3 segmentos ({minimo})")
+    validar_remoto(cfg["RCLONE_REMOTE"])
     cfg["CAMERAS"] = _parsear_camaras(cfg["CAMERAS"])
     return cfg
+
+
+def validar_remoto(remoto):
+    """Exige una carpeta concreta: el borrado por antigüedad nunca debe poder
+    apuntar a la raíz de un Drive ni a un directorio amplio."""
+    if remoto.startswith("/"):
+        partes = [p for p in remoto.split("/") if p]
+        if len(partes) < 2:
+            raise ConfigError("RCLONE_REMOTE local debe ser una carpeta dedicada "
+                              "(al menos dos niveles, p. ej. /var/clips/motion)")
+        ruta = remoto
+    else:
+        nombre, sep, ruta = remoto.partition(":")
+        if not sep or not nombre:
+            raise ConfigError('RCLONE_REMOTE debe tener la forma "remoto:carpeta"')
+        if not ruta.strip("/"):
+            raise ConfigError("RCLONE_REMOTE debe incluir una carpeta (por ejemplo "
+                              f'"{nombre}:MotionRecorder"), no la raíz del remoto')
+    if ".." in ruta.split("/"):
+        raise ConfigError("RCLONE_REMOTE no puede contener '..'")
 
 
 def _parsear_camaras(elementos):
@@ -895,6 +917,180 @@ class ArmadorClips(threading.Thread):
                           flush=True)
 
 
+# ---------------------------------------------------------------------------
+# Cola local y subida a Google Drive (Task 5)
+# ---------------------------------------------------------------------------
+
+PATRON_CLIP = re.compile(
+    r"^(?P<cam>.+?)_(?P<fecha>\d{8})_(?P<hora>\d{6})(?:_\d+)?\.mp4$")
+ESPERA_SUBIDA_MIN = 30      # s tras el primer fallo de subida
+ESPERA_SUBIDA_MAX = 900     # s, tope de la espera creciente
+ESPERA_SUBIDA_GRAVE = 900   # s tras un fallo de autenticación, cuota o config
+ESPERA_ARCHIVO_NUEVO = 2    # s sin modificar antes de considerar un clip completo
+TIMEOUT_SUBIDA = 1800       # s máximos por clip
+
+# Texto de rclone -> tipo de fallo. Se evalúan en este orden.
+FALLOS_RCLONE = (
+    ("cuota", ("storagequotaexceeded", "quota", "ratelimitexceeded")),
+    ("config", ("didn't find section", "not found in config", "unknown remote")),
+    ("auth", ("invalid_grant", "token expired", "failed to configure token",
+              "couldn't fetch token", "oauth2", "unauthorized", "401",
+              "insufficientpermissions", "access_denied", "forbidden", "403")),
+)
+
+
+def clasificar_error_rclone(texto):
+    """'cuota', 'config', 'auth' o 'red' (cualquier otro fallo, reintentable)."""
+    t = texto.lower()
+    for tipo, patrones in FALLOS_RCLONE:
+        if any(p in t for p in patrones):
+            return tipo
+    return "red"
+
+
+def destino_remoto(remoto, nombre_archivo):
+    """Carpeta remota de un clip: <remoto>/<cámara>/AAAA-MM-DD, o None."""
+    m = PATRON_CLIP.match(nombre_archivo)
+    if not m:
+        return None
+    f = m.group("fecha")
+    return f"{remoto.rstrip('/')}/{m.group('cam')}/{f[:4]}-{f[4:6]}-{f[6:]}"
+
+
+def listar_cola(carpeta, ahora=None):
+    """Clips terminados pendientes de subir, del más viejo al más nuevo."""
+    ahora = time.time() if ahora is None else ahora
+    try:
+        nombres = os.listdir(carpeta)
+    except FileNotFoundError:
+        return []
+    clips = []
+    for n in nombres:
+        ruta = os.path.join(carpeta, n)
+        if not PATRON_CLIP.match(n):
+            continue
+        try:
+            mtime = os.path.getmtime(ruta)
+        except FileNotFoundError:
+            continue
+        if ahora - mtime >= ESPERA_ARCHIVO_NUEVO:
+            clips.append((mtime, ruta))
+    return [r for _, r in sorted(clips)]
+
+
+def espera_subida(fallos):
+    return min(ESPERA_SUBIDA_MIN * 2 ** max(fallos - 1, 0), ESPERA_SUBIDA_MAX)
+
+
+def comprobar_drive(remoto, rclone="rclone"):
+    """Comprueba que el remoto existe y responde. Devuelve (ok, detalle)."""
+    if remoto.startswith("/"):
+        existente = remoto
+        while existente != "/" and not os.path.isdir(existente):
+            existente = os.path.dirname(existente)
+        ok = os.access(existente, os.W_OK)
+        return ok, "carpeta local " + ("accesible" if ok else "no escribible")
+    nombre = remoto.partition(":")[0]
+    try:
+        r = subprocess.run([rclone, "about", nombre + ":", "--ask-password=false"],
+                           capture_output=True, text=True, timeout=45,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, f"no se pudo ejecutar rclone: {e}"
+    if r.returncode != 0:
+        ultima = (r.stderr.strip().splitlines() or ["sin detalle"])[-1]
+        return False, f"{clasificar_error_rclone(r.stderr)}: {ultima[:150]}"
+    libre = next((l.split(":", 1)[1].strip() for l in r.stdout.splitlines()
+                  if l.startswith("Free")), "?")
+    return True, f"remoto '{nombre}' accesible, libre {libre}"
+
+
+class SubidorDrive(threading.Thread):
+    """Sube los clips de la cola con rclone y borra el local solo si salió bien."""
+
+    def __init__(self, cfg, parar, rclone="rclone", espera=espera_subida,
+                 pausa_grave=ESPERA_SUBIDA_GRAVE, sondeo=5):
+        super().__init__(name="subidor", daemon=True)
+        self.remoto = cfg["RCLONE_REMOTE"]
+        self.carpeta = os.path.expanduser(cfg["CLIPS_DIR"])
+        self.parar, self.rclone = parar, rclone
+        self._espera, self._pausa_grave, self._sondeo = espera, pausa_grave, sondeo
+        self.fallos = 0
+        self.avisado = False
+
+    def log(self, mensaje):
+        print(f"[subida] {mensaje}", file=sys.stderr, flush=True)
+
+    def subir(self, ruta):
+        """Sube un clip. Devuelve (ok, tipo_de_fallo, detalle)."""
+        destino = destino_remoto(self.remoto, os.path.basename(ruta))
+        if destino is None:
+            return False, "config", "nombre de clip no reconocido"
+        cmd = [self.rclone, "copy", ruta, destino, "--ask-password=false",
+               "--stats", "0", "--log-level", "ERROR", "--retries", "1",
+               "--low-level-retries", "5", "--contimeout", "20s", "--timeout", "60s"]
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                    text=True, errors="replace")
+        except OSError as e:
+            return False, "config", f"no se pudo ejecutar rclone: {e.strerror}"
+        inicio = time.time()
+        while proc.poll() is None:
+            if self.parar.is_set() or time.time() - inicio > TIMEOUT_SUBIDA:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                proc.stderr.close()
+                return False, "red", "interrumpida"
+            time.sleep(0.2)
+        error = proc.stderr.read()
+        proc.stderr.close()
+        if proc.returncode == 0:
+            return True, None, destino
+        ultima = (error.strip().splitlines() or ["sin detalle"])[-1][:200]
+        return False, clasificar_error_rclone(error), ultima
+
+    def procesar_cola(self):
+        """Sube todo lo pendiente. Devuelve la espera (s) si hubo un fallo."""
+        for ruta in listar_cola(self.carpeta):
+            if self.parar.is_set():
+                return 0
+            ok, tipo, detalle = self.subir(ruta)
+            if ok:
+                os.remove(ruta)    # solo tras una subida verificada por rclone
+                self.log(f"subido {os.path.basename(ruta)} -> {detalle}")
+                if self.avisado:
+                    avisar("subida a Drive restablecida")
+                    self.avisado = False
+                self.fallos = 0
+                continue
+            self.fallos += 1
+            self.log(f"fallo ({tipo}) con {os.path.basename(ruta)}: {detalle}")
+            if tipo in ("auth", "cuota", "config"):
+                if not self.avisado:
+                    avisar({"auth": "Drive rechazó la autenticación: revisa el remoto "
+                                    "con 'rclone config reconnect'",
+                            "cuota": "Drive sin espacio o con límite de tasa",
+                            "config": "configuración de rclone inválida"}[tipo]
+                           + f". Los clips quedan en {self.carpeta}")
+                    self.avisado = True
+                return self._pausa_grave
+            if self.fallos == 3 and not self.avisado:
+                avisar(f"sin conexión con Drive; los clips quedan en {self.carpeta}")
+                self.avisado = True
+            return self._espera(self.fallos)
+        return 0
+
+    def run(self):
+        while not self.parar.is_set():
+            espera = self.procesar_cola() or self._sondeo
+            self.parar.wait(espera)
+
+
 def ejecutar_servicio(cfg, camaras, buffer=True, detector=True, depurar=False):
     """Corre buffer y/o detector por cámara hasta recibir SIGINT o SIGTERM."""
     parar = threading.Event()
@@ -930,6 +1126,10 @@ def ejecutar_servicio(cfg, camaras, buffer=True, detector=True, depurar=False):
                                  name=f"{titulo}-{pieza.etiqueta}", daemon=True)
             h.start()
             hilos.append(h)
+    if buffer and detector and not depurar:
+        subidor = SubidorDrive(cfg, parar)
+        subidor.start()
+        hilos.append(subidor)
     while not parar.is_set() and any(h.is_alive() for h in hilos):
         parar.wait(1)
     parar.set()
@@ -961,6 +1161,12 @@ def comando_check(cfg, camaras):
         ok, detalle = sondear_rtsp(ip, cfg["CAM_PORT"])
         print(f"    RTSP      : [{'ok' if ok else 'FALLA'}] {detalle}")
         fallos += 0 if ok else 1
+
+    print("Drive:")
+    ok, detalle = comprobar_drive(cfg["RCLONE_REMOTE"])
+    print(f"  destino   : {cfg['RCLONE_REMOTE']}")
+    print(f"  acceso    : [{'ok' if ok else 'FALLA'}] {detalle}")
+    fallos += 0 if ok else 1
 
     if fallos:
         print(f"\nLa comprobación encontró {fallos} problema(s).")

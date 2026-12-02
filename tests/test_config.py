@@ -104,6 +104,7 @@ class CheckTest(unittest.TestCase):
     def test_check_no_imprime_la_contrasena(self):
         ruta = self.conf_temporal(BASE.replace('"p"', '"secretisima"'))
         with mock.patch.object(mr, "sondear_rtsp", return_value=(True, "RTSP/1.0 200 OK")), \
+             mock.patch.object(mr, "comprobar_drive", return_value=(True, "ok")), \
              mock.patch.object(mr.shutil, "which", return_value="/usr/bin/x"):
             codigo, out, err = self.ejecutar(["--config", ruta, "--check"])
         self.assertEqual(codigo, 0)
@@ -113,6 +114,7 @@ class CheckTest(unittest.TestCase):
     def test_comando_ausente(self):
         ruta = self.conf_temporal(BASE)
         with mock.patch.object(mr, "sondear_rtsp", return_value=(True, "ok")), \
+             mock.patch.object(mr, "comprobar_drive", return_value=(True, "ok")), \
              mock.patch.object(mr.shutil, "which", return_value=None):
             codigo, out, _ = self.ejecutar(["--config", ruta, "--check"])
         self.assertEqual(codigo, 1)
@@ -121,6 +123,7 @@ class CheckTest(unittest.TestCase):
     def test_camara_sin_respuesta(self):
         ruta = self.conf_temporal(BASE)
         with mock.patch.object(mr, "sondear_rtsp", return_value=(False, "sin conexión")), \
+             mock.patch.object(mr, "comprobar_drive", return_value=(True, "ok")), \
              mock.patch.object(mr.shutil, "which", return_value="/usr/bin/x"):
             codigo, out, _ = self.ejecutar(["--config", ruta, "--check"])
         self.assertEqual(codigo, 1)

@@ -3,7 +3,7 @@
 Graba clips de video (con audio) cuando una cámara Tapo detecta movimiento y
 los sube a Google Drive con `rclone`. No usa la app ni la nube de TP-Link.
 
-**Estado: Tasks 1 a 4 hechas (config, `--check`, buffer circular, detector y clips locales); el resto está planificado.** Ver `PLAN.md` para el diseño y las
+**Estado: Tasks 1 a 5 hechas (config, `--check`, buffer circular, detector, clips y subida a Drive); el resto está planificado.** Ver `PLAN.md` para el diseño y las
 tareas, y `AGENTS.md` para el contexto de trabajo.
 
 ## Por qué existe
@@ -24,6 +24,36 @@ ni Tapo Care. Este servicio guarda los eventos de movimiento en Drive
 
 Vive fuera del repositorio, en `~/.config/motion-recorder/recorder.conf`
 (`chmod 600`). Ver `recorder.conf.example`.
+
+## Uso
+- `./motion_recorder.py --check`: valida la configuración, `ffmpeg`, `rclone`,
+  la respuesta RTSP de cada cámara y el acceso al remoto de Drive.
+- `./motion_recorder.py`: buffer, detector, armado de clips y subida.
+- `./motion_recorder.py --debug`: solo el detector, imprime el nivel de
+  movimiento de cada frame para calibrar `MOTION_THRESHOLD`.
+
+Los clips se arman en `CLIPS_DIR` y se suben a
+`RCLONE_REMOTE/<cámara>/AAAA-MM-DD/`. El clip local se borra solo cuando
+`rclone` confirma la subida. Si no hay red o falla la autenticación, el clip
+queda en la cola y se reintenta con espera creciente. `RCLONE_REMOTE` debe
+apuntar a una carpeta concreta (`gdrive:MotionRecorder`), nunca a la raíz.
+
+## Configurar Google Drive (client ID propio)
+El client ID compartido de rclone se retira durante 2026, así que hace falta uno
+propio.
+1. En <https://console.cloud.google.com/> crea un proyecto y activa la
+   **Google Drive API**.
+2. En *Google Auth Platform* configura la pantalla de consentimiento (tipo
+   externo) y **publícala en producción**. En modo "Testing", Google caduca el
+   token de renovación a los 7 días y la subida fallaría cada semana.
+3. Crea unas credenciales *ID de cliente OAuth* de tipo **aplicación de
+   escritorio** y copia el client ID y el secreto.
+4. Ejecuta `rclone config`, crea un remoto `gdrive` de tipo `drive`, pega el
+   client ID y el secreto y elige el scope `drive.file` (solo acceso a los
+   archivos que crea la aplicación). Deja vacío `root_folder_id`.
+5. En una máquina sin navegador, ejecuta `rclone authorize "drive" "<token>"`
+   desde otra máquina y pega el resultado.
+6. Comprueba con `./motion_recorder.py --check`.
 
 ## Licencia
 

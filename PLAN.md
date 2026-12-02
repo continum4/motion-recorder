@@ -104,6 +104,11 @@ Piezas:
 ### Task 5: Subida a Google Drive con rclone
 - Objetivo: subir cada clip a `MotionRecorder/Sala/AAAA-MM-DD/` y borrar el local
   solo tras una subida correcta.
+- Hecho. La cola es `CLIPS_DIR`: un hilo sube con `rclone copy` (verifica
+  hashes) y borra el local solo con código de salida 0. Los fallos se clasifican
+  en red (reintento 30 s, 60 s... hasta 15 min), y autenticación, cuota o
+  configuración (aviso con `notify-send` y reintento cada 15 min). `RCLONE_REMOTE`
+  se valida para que nunca apunte a la raíz.
 - Guía: cola local con reintentos con espera creciente. Documentar en el README
   la creación del client ID propio y `rclone config` (scope `drive.file`).
 - Pruebas: sin red el clip queda en cola y se sube al volver; un fallo de
