@@ -7,6 +7,7 @@ Task 3: detector de movimiento sobre el stream de baja resolución.
 Task 4: armado de clips (pre-roll + evento + post-roll) a partir del buffer.
 Task 5: cola local y subida a Google Drive con rclone.
 Task 6: retención en Drive, tope de la cola local y estado del almacenamiento.
+Task 7: notificaciones opcionales (clip subido, ausencia de clips) y servicio systemd.
 Solo biblioteca estándar; ffmpeg y rclone son programas externos.
 """
 
@@ -50,6 +51,8 @@ ESQUEMA = {
     "RCLONE_REMOTE": (str, "gdrive:MotionRecorder"),
     "RETENTION_DAYS": (int, 7),
     "LOCAL_QUEUE_MAX_MB": (int, 2048),
+    "NOTIFY_UPLOAD": (int, 0),
+    "NO_CLIPS_ALERT_HOURS": (int, 0),
 }
 
 
@@ -205,6 +208,8 @@ def validar_config(crudo):
     for clave in ("MOTION_THRESHOLD", "MOTION_CONFIRM", "MOTION_END_SECONDS"):
         if cfg[clave] < 1:
             raise ConfigError(f"{clave} debe ser al menos 1")
+    if cfg["NOTIFY_UPLOAD"] not in (0, 1):
+        raise ConfigError("NOTIFY_UPLOAD debe ser 0 o 1")
     if cfg["RETENTION_DAYS"] < 1:
         raise ConfigError("RETENTION_DAYS debe ser al menos 1")
     if cfg["LOCAL_QUEUE_MAX_MB"] < 50:
@@ -904,11 +909,49 @@ class PlanificadorClips:
         return salida
 
 
+class EstadoCamara:
+    """Dato compartido: cuándo se generó el último clip de una cámara."""
+
+    def __init__(self):
+        self.ultimo_clip = time.time()
+
+
+class VigilanteClips(threading.Thread):
+    """Avisa si una cámara lleva demasiado tiempo sin generar clips.
+
+    Puede indicar que el detector o el buffer dejaron de funcionar sin fallar.
+    Avisa una vez por episodio y se rearma cuando vuelve a haber un clip.
+    """
+
+    def __init__(self, titulo, horas, estado, parar, cada=60):
+        super().__init__(name=f"{titulo}-vigilante", daemon=True)
+        self.titulo, self.horas, self.estado = titulo, horas, estado
+        self.parar, self.cada = parar, cada
+        self.avisado = False
+
+    def revisar(self, ahora=None):
+        ahora = time.time() if ahora is None else ahora
+        sin_clips = ahora - self.estado.ultimo_clip
+        if sin_clips > self.horas * 3600:
+            if not self.avisado:
+                avisar(f"[{self.titulo}] lleva {sin_clips / 3600:.0f} h sin generar clips. "
+                       "Si no es normal, revisa el detector con --debug")
+                self.avisado = True
+        else:
+            self.avisado = False
+
+    def run(self):
+        while not self.parar.wait(self.cada):
+            self.revisar()
+
+
 class ArmadorClips(threading.Thread):
     """Hilo que arma los clips cuando el planificador los da por listos."""
 
-    def __init__(self, titulo, cfg, carpeta, planificador, parar, armar=armar_clip):
+    def __init__(self, titulo, cfg, carpeta, planificador, parar, armar=armar_clip,
+                 estado=None):
         super().__init__(name=f"{titulo}-clips", daemon=True)
+        self.estado = estado
         self.titulo, self.carpeta = titulo, carpeta
         self.destino = os.path.expanduser(cfg["CLIPS_DIR"])
         self.planificador, self.parar, self._armar = planificador, parar, armar
@@ -918,6 +961,8 @@ class ArmadorClips(threading.Thread):
             for desde, hasta in self.planificador.listos(time.time()):
                 ruta = self._armar(self.titulo, self.carpeta, desde, hasta, self.destino)
                 if ruta:
+                    if self.estado is not None:
+                        self.estado.ultimo_clip = time.time()
                     mb = os.path.getsize(ruta) / 1e6
                     print(f"[{self.titulo}] clip guardado: {ruta} "
                           f"({hasta - desde:.0f} s, {mb:.1f} MB)", file=sys.stderr,
@@ -1023,6 +1068,7 @@ class SubidorDrive(threading.Thread):
         self.parar, self.rclone = parar, rclone
         self._espera, self._pausa_grave, self._sondeo = espera, pausa_grave, sondeo
         self.max_mb = cfg.get("LOCAL_QUEUE_MAX_MB")
+        self.notificar_subida = bool(cfg.get("NOTIFY_UPLOAD"))
         self.fallos = 0
         self.avisado = False
         self.aviso_tope = False
@@ -1088,6 +1134,8 @@ class SubidorDrive(threading.Thread):
             if ok:
                 os.remove(ruta)    # solo tras una subida verificada por rclone
                 self.log(f"subido {os.path.basename(ruta)} -> {detalle}")
+                if self.notificar_subida:
+                    avisar(f"clip subido a Drive: {os.path.basename(ruta)}")
                 if self.avisado:
                     avisar("subida a Drive restablecida")
                     self.avisado = False
@@ -1365,9 +1413,16 @@ def ejecutar_servicio(cfg, camaras, buffer=True, detector=True, depurar=False):
                     plan.evento(tipo, t)
 
                 vigilador.al_evento = al_evento
-                armador = ArmadorClips(titulo, cfg, piezas[0].carpeta, plan, parar)
+                estado = EstadoCamara()
+                armador = ArmadorClips(titulo, cfg, piezas[0].carpeta, plan, parar,
+                                       estado=estado)
                 armador.start()
                 hilos.append(armador)
+                if cfg["NO_CLIPS_ALERT_HOURS"] > 0:
+                    vigilante = VigilanteClips(titulo, cfg["NO_CLIPS_ALERT_HOURS"],
+                                               estado, parar)
+                    vigilante.start()
+                    hilos.append(vigilante)
         for pieza in piezas:
             h = threading.Thread(target=pieza.ejecutar,
                                  name=f"{titulo}-{pieza.etiqueta}", daemon=True)

@@ -42,3 +42,7 @@ RETENTION_DAYS=7
 
 # Tope de la cola local de clips pendientes de subir (MB)
 LOCAL_QUEUE_MAX_MB=2048
+
+# Notificaciones de escritorio opcionales
+NOTIFY_UPLOAD=0          # 1 = avisar cada vez que se sube un clip
+NO_CLIPS_ALERT_HOURS=0   # avisar si una cámara pasa tantas horas sin clips (0 = desactivado)

@@ -9,8 +9,9 @@ los sube a Google Drive con `rclone`. Sin apps ni nube de TP-Link.
 
 ## Estado
 
-Tasks 1 a 6 hechas (`--check`, buffer, detector, clips, subida y retención;
-pruebas en `tests/`). **Seguir por la Task 7 de `PLAN.md` y avanzar en orden.**
+Tasks 1 a 6 hechas; Task 7 preparada (unidad `systemd/motion-recorder.service` y
+notificaciones opcionales), **pendiente instalarla con permiso del usuario y
+hacer las pruebas de reinicio**. Después, la Task 8.
 
 ## Decisiones ya tomadas
 

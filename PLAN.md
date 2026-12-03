@@ -131,6 +131,9 @@ Piezas:
 ### Task 7: Servicio systemd y notificaciones
 - Objetivo: `systemd/motion-recorder.service` con `Restart=on-failure` y logs
   sin contraseñas.
+- Hecho en el repo: unidad `systemd/motion-recorder.service` (validada con
+  `systemd-analyze`), `NOTIFY_UPLOAD` y `NO_CLIPS_ALERT_HOURS`. Pendiente:
+  instalarla y las pruebas con el servicio corriendo.
 - Guía: opcionalmente, notificación del último clip subido o alerta si no hay
   clips por un tiempo anormal.
 - Pruebas: reiniciar el servicio, matar `ffmpeg`, reiniciar sesión.

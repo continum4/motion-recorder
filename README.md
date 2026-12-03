@@ -3,7 +3,7 @@
 Graba clips de video (con audio) cuando una cámara Tapo detecta movimiento y
 los sube a Google Drive con `rclone`. No usa la app ni la nube de TP-Link.
 
-**Estado: Tasks 1 a 6 hechas (config, `--check`, buffer circular, detector, clips, subida y retención); el resto está planificado.** Ver `PLAN.md` para el diseño y las
+**Estado: Tasks 1 a 6 hechas y Task 7 preparada (config, `--check`, buffer circular, detector, clips, subida, retención y unidad systemd); el resto está planificado.** Ver `PLAN.md` para el diseño y las
 tareas, y `AGENTS.md` para el contexto de trabajo.
 
 ## Por qué existe
@@ -48,6 +48,23 @@ dentro de `RCLONE_REMOTE`. **Tope local:** si la cola de clips sin subir supera
 `LOCAL_QUEUE_MAX_MB`, se borran los más viejos y se avisa, para no llenar el
 disco.
 
+
+## Instalar como servicio (systemd de usuario)
+```
+systemctl --user link ~/Projects/motion-recorder/systemd/motion-recorder.service
+systemctl --user enable --now motion-recorder
+systemctl --user status motion-recorder
+journalctl --user -u motion-recorder -f      # logs (sin contraseñas)
+```
+La unidad usa `%h/Projects/motion-recorder/motion_recorder.py`; si clonaste el
+repositorio en otra ruta, edita `ExecStart`. Reinicia solo si el proceso falla
+(`Restart=on-failure`). Si se agotan los intentos de autenticación con la cámara
+el programa termina sin error y no se reinicia, para no bloquearla. Para que
+arranque sin abrir sesión (mini PC): `loginctl enable-linger $USER`.
+
+Notificaciones opcionales en `recorder.conf`: `NOTIFY_UPLOAD=1` avisa de cada
+clip subido y `NO_CLIPS_ALERT_HOURS=24` avisa si una cámara pasa ese tiempo sin
+generar clips.
 
 ## Configurar Google Drive (client ID propio)
 El client ID compartido de rclone se retira durante 2026, así que hace falta uno

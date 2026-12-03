@@ -1,0 +1,23 @@
+[Unit]
+Description=motion-recorder: clips de movimiento de cámaras Tapo a Google Drive
+Documentation=https://github.com/continum4/motion-recorder
+After=network-online.target
+Wants=network-online.target
+# Sin límite de reinicios rápidos: la red puede tardar en volver
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# Si clonaste el repositorio en otra ruta, ajusta esta línea
+ExecStart=/usr/bin/python3 %h/Projects/motion-recorder/motion_recorder.py
+Restart=on-failure
+RestartSec=10
+# SIGTERM = apagado ordenado (detiene ffmpeg y rclone)
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target
