@@ -162,3 +162,34 @@ Piezas:
 - Calibrar el detector para evitar falsas alarmas (usar `--debug`).
 - Bloqueo de la cámara por intentos de autenticación fallidos.
 - El audio depende de tener el micrófono activo en la app Tapo.
+
+## Ideas futuras (sin planificar)
+
+### Panel para ver los clips de Drive
+Necesidad: un panel que se conecte a Drive y muestre los videos.
+- Que muestre, como mínimo: lista por cámara y fecha, reproducción en el
+  navegador, espacio usado y clips próximos a vencer (lo que ya calcula `--status`).
+- Opciones a evaluar, de menor a mayor esfuerzo:
+  1. `rclone serve http` o `rclone serve webdav` sobre el remoto `motion:`
+     (reutiliza el token existente y no necesita OAuth nuevo). Sirve como visor
+     básico; hay que verificar si reproduce MP4 con audio directamente.
+  2. Un panel propio en Python (solo biblioteca estándar) que consulte `rclone
+     lsjson` y sirva los videos con `rclone cat`. Sin dependencias nuevas.
+  3. Un panel web con login de Google. Pregunta abierta: con el scope `drive.file`
+     solo se ven los archivos de la misma aplicación (client ID); hay que
+     comprobar si un client ID de tipo "aplicación web" del mismo proyecto cuenta
+     como la misma aplicación. Si no, el panel no vería los clips.
+- Seguridad: si el panel sale de la red local, exige autenticación y HTTPS; no
+  exponer `rclone serve` sin usuario y contraseña.
+- Reproducción: los clips son MP4 con H.264 y AAC, compatibles con navegadores.
+
+### Otras mejoras anotadas
+- **Credenciales por cámara** en `CAMERAS`, para cuentas de cámara distintas.
+- **Relé local (go2rtc)** para que `ffmpeg` no reciba la contraseña en su línea
+  de comando, y para cámaras que solo se alcanzan por `tapo://`.
+- **Eventos de la cámara** (ONVIF o pytapo) en lugar de, o junto con, el detector
+  por software.
+- **Recorte exacto de los clips** (hoy son segmentos completos, de 10 a 12 s de más
+  por extremo). Exigiría cortar en keyframes o recodificar.
+- **Vaciar el evento en curso al parar el servicio**, para no perder el clip de un
+  evento que coincida con un reinicio.
