@@ -183,6 +183,24 @@ Necesidad: un panel que se conecte a Drive y muestre los videos.
   exponer `rclone serve` sin usuario y contraseña.
 - Reproducción: los clips son MP4 con H.264 y AAC, compatibles con navegadores.
 
+### Panel para ajustar la sensibilidad del detector
+Necesidad: reducir falsas alarmas sin editar `recorder.conf` a mano.
+- La sensibilidad que cuenta es la del detector propio (`MOTION_THRESHOLD`,
+  `MOTION_CONFIRM`, `MOTION_END_SECONDS`), no la de la app Tapo.
+- Funciones:
+  1. Editar esos parámetros y reiniciar el servicio con un botón.
+  2. Gráfica del nivel de movimiento en vivo con la línea del umbral.
+  3. Lista de eventos recientes con su nivel máximo (ya está en el log).
+  4. **Zonas ignoradas:** marcar sobre la imagen áreas a no analizar (ventana,
+     persiana, tele). Suele quitar más falsas alarmas que subir el umbral, que
+     afecta a toda la imagen. Requiere programar una máscara en el detector.
+- Seguridad: el config contiene `CAM_PASS`. El panel debe escuchar solo en la red
+  local, pedir contraseña y no mostrar ni devolver nunca la contraseña de la cámara.
+  Al escribir el config, conservar permisos 600 y validar con el mismo parser.
+- Podría ser el mismo panel que el de los clips de Drive.
+- Referencia de calibración: en Sala, una persona pasando da de 36 a 131 ‰ y el
+  reposo de 0 a 2 ‰.
+
 ### Cifrar los clips antes de subirlos a Drive
 Objetivo: que Google (o quien acceda a tu cuenta de Drive) no pueda ver los videos.
 - **Opción recomendada: `rclone crypt`.** Un remoto `crypt` que envuelve a
