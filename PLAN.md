@@ -119,6 +119,12 @@ Piezas:
 - Objetivo: `rclone delete --min-age 7d` y `rclone rmdirs` periódicos (una vez al
   día), tope de tamaño de la cola local y vaciado de papelera (`rclone cleanup` o
   `--drive-use-trash=false`) para que el borrado libere espacio.
+- Hecho. `--retention [--dry-run]` y `--status`; el servicio aplica la retención
+  una vez al día (recuerda la última pasada en `~/.local/state/motion-recorder/`).
+  Usa `rclone delete --min-age --include "*.mp4" --drive-use-trash=false` y
+  `rclone rmdirs --leave-root`; no se usa `rclone cleanup` porque vaciaría toda la
+  papelera. Probado en Drive con archivos de 10, 6 y 0 días: solo se borró el de
+  10 días y la papelera no cambió.
 - Pruebas: con archivos de prueba antiguos solo se borran los de más de 7 días.
 - Demo: un comando muestra el espacio usado y los clips antiguos desaparecen.
 

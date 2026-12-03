@@ -41,6 +41,14 @@ Los clips se arman en `CLIPS_DIR` y se suben a
 queda en la cola y se reintenta con espera creciente. `RCLONE_REMOTE` debe
 apuntar a una carpeta concreta (`gdrive:MotionRecorder`), nunca a la raíz.
 
+**Retención.** Una vez al día el servicio borra de Drive los clips `.mp4` con
+más de `RETENTION_DAYS` días y las carpetas que queden vacías. El borrado es
+definitivo (no pasa por la papelera) para liberar espacio. Solo toca `.mp4`
+dentro de `RCLONE_REMOTE`. **Tope local:** si la cola de clips sin subir supera
+`LOCAL_QUEUE_MAX_MB`, se borran los más viejos y se avisa, para no llenar el
+disco.
+
+
 ## Configurar Google Drive (client ID propio)
 El client ID compartido de rclone se retira durante 2026, así que hace falta uno
 propio.
