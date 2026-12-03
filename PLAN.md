@@ -183,6 +183,30 @@ Necesidad: un panel que se conecte a Drive y muestre los videos.
   exponer `rclone serve` sin usuario y contraseña.
 - Reproducción: los clips son MP4 con H.264 y AAC, compatibles con navegadores.
 
+### Cifrar los clips antes de subirlos a Drive
+Objetivo: que Google (o quien acceda a tu cuenta de Drive) no pueda ver los videos.
+- **Opción recomendada: `rclone crypt`.** Un remoto `crypt` que envuelve a
+  `motion:` y cifra el contenido (y, si se quiere, los nombres de archivos y
+  carpetas) antes de subir. El programa solo necesitaría apuntar `RCLONE_REMOTE`
+  al remoto cifrado; no hay que cambiar el flujo de subida ni de retención.
+- **Qué cambia:**
+  - En la web o la app de Drive los clips se ven como archivos ilegibles; para
+    verlos hay que pasar por `rclone` (por ejemplo `rclone serve http` sobre el
+    remoto cifrado, que sí muestra los videos descifrados, o el panel).
+  - `crypt` no ofrece hash del contenido en claro, así que la verificación de la
+    subida se reduce a tamaño y fecha. Habría que ajustar lo que dicen la
+    documentación y `--check`.
+  - La contraseña y la sal de `crypt` quedan en `rclone.conf` (ofuscadas, no
+    cifradas). Protegen contra Google o una cuenta de Drive comprometida, no contra
+    alguien con acceso a tu PC.
+  - **Si se pierden la contraseña y la sal, los videos no se pueden recuperar.**
+    Guardarlas en un gestor de contraseñas.
+- A comprobar antes de adoptarlo: que `rclone about`, `lsjson --include "*.mp4"` y
+  `delete --min-age` se comporten igual a través de `crypt` (la retención depende de
+  ello) y que el nombre de archivo cifrado no rompa la validación de `RCLONE_REMOTE`.
+- Alternativa descartada: cifrar con `age` o `gpg` desde el programa. Añade una
+  dependencia y más código sin ventaja sobre `crypt`.
+
 ### Otras mejoras anotadas
 - **Credenciales por cámara** en `CAMERAS`, para cuentas de cámara distintas.
 - **Relé local (go2rtc)** para que `ffmpeg` no reciba la contraseña en su línea
