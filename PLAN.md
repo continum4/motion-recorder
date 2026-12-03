@@ -131,9 +131,13 @@ Piezas:
 ### Task 7: Servicio systemd y notificaciones
 - Objetivo: `systemd/motion-recorder.service` con `Restart=on-failure` y logs
   sin contraseñas.
-- Hecho en el repo: unidad `systemd/motion-recorder.service` (validada con
-  `systemd-analyze`), `NOTIFY_UPLOAD` y `NO_CLIPS_ALERT_HOURS`. Pendiente:
-  instalarla y las pruebas con el servicio corriendo.
+- Hecho: unidad `systemd/motion-recorder.service` (validada con
+  `systemd-analyze`), `NOTIFY_UPLOAD` y `NO_CLIPS_ALERT_HOURS`. Instalada y
+  probada: matar un `ffmpeg` (se relanza solo en menos de 20 s), `restart`, matar
+  el proceso principal (systemd lo reinicia en 10 s, sin `ffmpeg` huérfanos) y
+  reinicio del PC (arranca solo, 0 reinicios). Sin contraseñas en el journal.
+  Límite conocido: la contraseña RTSP es visible en la línea de comando de
+  `ffmpeg`.
 - Guía: opcionalmente, notificación del último clip subido o alerta si no hay
   clips por un tiempo anormal.
 - Pruebas: reiniciar el servicio, matar `ffmpeg`, reiniciar sesión.

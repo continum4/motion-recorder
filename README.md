@@ -3,7 +3,7 @@
 Graba clips de video (con audio) cuando una cámara Tapo detecta movimiento y
 los sube a Google Drive con `rclone`. No usa la app ni la nube de TP-Link.
 
-**Estado: Tasks 1 a 6 hechas y Task 7 preparada (config, `--check`, buffer circular, detector, clips, subida, retención y unidad systemd); el resto está planificado.** Ver `PLAN.md` para el diseño y las
+**Estado: Tasks 1 a 7 hechas (config, `--check`, buffer circular, detector, clips, subida, retención y servicio systemd); el resto está planificado.** Ver `PLAN.md` para el diseño y las
 tareas, y `AGENTS.md` para el contexto de trabajo.
 
 ## Por qué existe
@@ -61,6 +61,10 @@ repositorio en otra ruta, edita `ExecStart`. Reinicia solo si el proceso falla
 (`Restart=on-failure`). Si se agotan los intentos de autenticación con la cámara
 el programa termina sin error y no se reinicia, para no bloquearla. Para que
 arranque sin abrir sesión (mini PC): `loginctl enable-linger $USER`.
+
+**Límite conocido:** mientras corre, la contraseña de la cámara es visible en la
+línea de comando de `ffmpeg` (`ps`, `systemctl status`) para los usuarios del
+equipo. Al compartir la salida de esos comandos, enmascárala.
 
 Notificaciones opcionales en `recorder.conf`: `NOTIFY_UPLOAD=1` avisa de cada
 clip subido y `NO_CLIPS_ALERT_HOURS=24` avisa si una cámara pasa ese tiempo sin

@@ -9,9 +9,15 @@ los sube a Google Drive con `rclone`. Sin apps ni nube de TP-Link.
 
 ## Estado
 
-Tasks 1 a 6 hechas; Task 7 preparada (unidad `systemd/motion-recorder.service` y
-notificaciones opcionales), **pendiente instalarla con permiso del usuario y
-hacer las pruebas de reinicio**. Después, la Task 8.
+Tasks 1 a 7 hechas. El servicio de usuario `motion-recorder` está instalado
+(`systemctl --user link` + `enable --now`) y arranca solo con la sesión. **Seguir
+por la Task 8** (calibración con persiana o sombra reales, README final, segunda
+cámara). Pendiente conocido: la contraseña RTSP es visible en la línea de comando
+de `ffmpeg` (`ps`, `systemctl status`); la solución prevista es un relé local
+(go2rtc).
+
+Al mostrar la salida de `systemctl status` o `ps`, enmascarar siempre la URL
+RTSP (`sed -E 's#(rtsp://[^:/@ ]+:)[^@ ]+@#\1***@#g'`).
 
 ## Decisiones ya tomadas
 
