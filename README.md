@@ -3,7 +3,7 @@
 Graba clips de video (con audio) cuando una cámara Tapo detecta movimiento y
 los sube a Google Drive con `rclone`. No usa la app ni la nube de TP-Link.
 
-**Estado: Tasks 1 a 5 hechas (config, `--check`, buffer circular, detector, clips y subida a Drive); el resto está planificado.** Ver `PLAN.md` para el diseño y las
+**Estado: Tasks 1 a 6 hechas (config, `--check`, buffer circular, detector, clips, subida y retención); el resto está planificado.** Ver `PLAN.md` para el diseño y las
 tareas, y `AGENTS.md` para el contexto de trabajo.
 
 ## Por qué existe
@@ -29,6 +29,9 @@ Vive fuera del repositorio, en `~/.config/motion-recorder/recorder.conf`
 - `./motion_recorder.py --check`: valida la configuración, `ffmpeg`, `rclone`,
   la respuesta RTSP de cada cámara y el acceso al remoto de Drive.
 - `./motion_recorder.py`: buffer, detector, armado de clips y subida.
+- `./motion_recorder.py --status`: espacio usado en Drive, clips vencidos y cola local.
+- `./motion_recorder.py --retention [--dry-run]`: aplica la retención ahora;
+  con `--dry-run` solo muestra qué se borraría.
 - `./motion_recorder.py --debug`: solo el detector, imprime el nivel de
   movimiento de cada frame para calibrar `MOTION_THRESHOLD`.
 

@@ -6,11 +6,14 @@ Task 2: buffer circular de segmentos de la cámara (stream principal).
 Task 3: detector de movimiento sobre el stream de baja resolución.
 Task 4: armado de clips (pre-roll + evento + post-roll) a partir del buffer.
 Task 5: cola local y subida a Google Drive con rclone.
+Task 6: retención en Drive, tope de la cola local y estado del almacenamiento.
 Solo biblioteca estándar; ffmpeg y rclone son programas externos.
 """
 
 import argparse
+import datetime
 import io
+import json
 import os
 import re
 import shutil
@@ -202,6 +205,10 @@ def validar_config(crudo):
     for clave in ("MOTION_THRESHOLD", "MOTION_CONFIRM", "MOTION_END_SECONDS"):
         if cfg[clave] < 1:
             raise ConfigError(f"{clave} debe ser al menos 1")
+    if cfg["RETENTION_DAYS"] < 1:
+        raise ConfigError("RETENTION_DAYS debe ser al menos 1")
+    if cfg["LOCAL_QUEUE_MAX_MB"] < 50:
+        raise ConfigError("LOCAL_QUEUE_MAX_MB debe ser al menos 50 (cabe un clip largo)")
     if cfg["SEGMENT_SECONDS"] < 2:
         raise ConfigError("SEGMENT_SECONDS debe ser al menos 2")
     if cfg["MAX_CLIP_SECONDS"] <= cfg["PRE_ROLL"] + cfg["POST_ROLL"]:
@@ -957,7 +964,7 @@ def destino_remoto(remoto, nombre_archivo):
     return f"{remoto.rstrip('/')}/{m.group('cam')}/{f[:4]}-{f[4:6]}-{f[6:]}"
 
 
-def listar_cola(carpeta, ahora=None):
+def listar_cola(carpeta, ahora=None, espera=ESPERA_ARCHIVO_NUEVO):
     """Clips terminados pendientes de subir, del más viejo al más nuevo."""
     ahora = time.time() if ahora is None else ahora
     try:
@@ -973,7 +980,7 @@ def listar_cola(carpeta, ahora=None):
             mtime = os.path.getmtime(ruta)
         except FileNotFoundError:
             continue
-        if ahora - mtime >= ESPERA_ARCHIVO_NUEVO:
+        if ahora - mtime >= espera:
             clips.append((mtime, ruta))
     return [r for _, r in sorted(clips)]
 
@@ -1015,11 +1022,29 @@ class SubidorDrive(threading.Thread):
         self.carpeta = os.path.expanduser(cfg["CLIPS_DIR"])
         self.parar, self.rclone = parar, rclone
         self._espera, self._pausa_grave, self._sondeo = espera, pausa_grave, sondeo
+        self.max_mb = cfg.get("LOCAL_QUEUE_MAX_MB")
         self.fallos = 0
         self.avisado = False
+        self.aviso_tope = False
 
     def log(self, mensaje):
         print(f"[subida] {mensaje}", file=sys.stderr, flush=True)
+
+    def aplicar_tope(self):
+        """Evita que una subida atascada llene el disco."""
+        if not self.max_mb:
+            return []
+        borrados = aplicar_tope_cola(self.carpeta, self.max_mb)
+        if borrados:
+            self.log(f"cola sobre el tope de {self.max_mb} MB; se borraron los clips "
+                     f"más viejos sin subir: {', '.join(borrados)}")
+            if not self.aviso_tope:
+                avisar(f"la cola de clips superó {self.max_mb} MB sin poder subirse; "
+                       f"se borraron {len(borrados)} clips antiguos")
+                self.aviso_tope = True
+        else:
+            self.aviso_tope = False
+        return borrados
 
     def subir(self, ruta):
         """Sube un clip. Devuelve (ok, tipo_de_fallo, detalle)."""
@@ -1087,8 +1112,230 @@ class SubidorDrive(threading.Thread):
 
     def run(self):
         while not self.parar.is_set():
+            self.aplicar_tope()
             espera = self.procesar_cola() or self._sondeo
             self.parar.wait(espera)
+
+
+# ---------------------------------------------------------------------------
+# Retención en Drive y control de espacio (Task 6)
+# ---------------------------------------------------------------------------
+
+PRIMERA_RETENCION = 120      # s tras arrancar antes de la primera pasada
+INTERVALO_RETENCION = 86400  # s entre pasadas (una vez al día)
+REINTENTO_RETENCION = 3600   # s tras un fallo
+
+
+class ErrorRclone(Exception):
+    def __init__(self, tipo, detalle):
+        super().__init__(f"{tipo}: {detalle}")
+        self.tipo, self.detalle = tipo, detalle
+
+
+def _rclone(args, rclone="rclone", timeout=900):
+    return subprocess.run([rclone] + args + ["--ask-password=false"],
+                          capture_output=True, text=True, timeout=timeout,
+                          stdin=subprocess.DEVNULL)
+
+
+def _error_de(r):
+    ultima = (r.stderr.strip().splitlines() or ["sin detalle"])[-1][:200]
+    return ErrorRclone(clasificar_error_rclone(r.stderr), ultima)
+
+
+def hora_modificacion(texto):
+    """ModTime de rclone (ISO 8601, a veces con nanosegundos) a epoch."""
+    texto = re.sub(r"(\.\d{6})\d+", r"\1", texto).replace("Z", "+00:00")
+    return datetime.datetime.fromisoformat(texto).timestamp()
+
+
+def listar_remoto(remoto, rclone="rclone"):
+    """Clips .mp4 del remoto como [{'ruta', 'bytes', 'mtime'}]. Vacío si no existe."""
+    r = _rclone(["lsjson", remoto, "-R", "--files-only", "--no-mimetype",
+                 "--include", "*.mp4"], rclone)
+    if r.returncode == 3:        # directory not found: aún no se ha subido nada
+        return []
+    if r.returncode != 0:
+        raise _error_de(r)
+    return [{"ruta": e["Path"], "bytes": e["Size"], "mtime": hora_modificacion(e["ModTime"])}
+            for e in json.loads(r.stdout or "[]")]
+
+
+def aplicar_retencion(remoto, dias, simular=False, rclone="rclone", ahora=None):
+    """Borra de `remoto` los .mp4 con más de `dias` días y las carpetas vacías.
+
+    Solo toca archivos *.mp4 dentro de `remoto` (la configuración obliga a que
+    sea una carpeta concreta). Con `simular` no borra nada. En Drive el borrado
+    es definitivo (sin papelera), así el espacio se libera de inmediato.
+    """
+    ahora = time.time() if ahora is None else ahora
+    archivos = listar_remoto(remoto, rclone)
+    viejos = [a for a in archivos if a["mtime"] < ahora - dias * 86400]
+    res = {"total": len(archivos), "viejos": len(viejos),
+           "bytes": sum(a["bytes"] for a in viejos), "borrado": False,
+           "rutas": [a["ruta"] for a in viejos]}
+    if simular:
+        return res
+    if viejos:
+        r = _rclone(["delete", remoto, "--min-age", f"{dias}d", "--include", "*.mp4",
+                     "--drive-use-trash=false"], rclone)
+        if r.returncode != 0:
+            raise _error_de(r)
+        res["borrado"] = True
+    r = _rclone(["rmdirs", remoto, "--leave-root"], rclone)
+    if r.returncode not in (0, 3):
+        raise _error_de(r)
+    return res
+
+
+def aplicar_tope_cola(carpeta, max_mb):
+    """Si la cola local supera `max_mb`, borra los clips más viejos hasta bajar
+    del tope. Conserva siempre el más reciente. Devuelve los nombres borrados."""
+    clips = listar_cola(carpeta, espera=0)
+    tamanos = {}
+    for ruta in clips:
+        try:
+            tamanos[ruta] = os.path.getsize(ruta)
+        except FileNotFoundError:
+            pass
+    total = sum(tamanos.values())
+    borrados = []
+    for ruta in clips[:-1]:
+        if total <= max_mb * 1024 * 1024:
+            break
+        try:
+            os.remove(ruta)
+        except FileNotFoundError:
+            continue
+        total -= tamanos.get(ruta, 0)
+        borrados.append(os.path.basename(ruta))
+    return borrados
+
+
+def ruta_estado():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(base, "motion-recorder", "retencion")
+
+
+def leer_ultima_retencion(ruta):
+    try:
+        with open(ruta, encoding="utf-8") as f:
+            return float(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def guardar_ultima_retencion(ruta, t):
+    os.makedirs(os.path.dirname(ruta), mode=0o700, exist_ok=True)
+    with open(ruta, "w", encoding="utf-8") as f:
+        f.write(f"{t:.0f}\n")
+
+
+class RetencionDiaria(threading.Thread):
+    """Aplica la retención una vez al día (se acuerda de la última pasada)."""
+
+    def __init__(self, cfg, parar, rclone="rclone", estado=None,
+                 primera=PRIMERA_RETENCION, intervalo=INTERVALO_RETENCION,
+                 reintento=REINTENTO_RETENCION, aplicar=aplicar_retencion):
+        super().__init__(name="retencion", daemon=True)
+        self.remoto, self.dias = cfg["RCLONE_REMOTE"], cfg["RETENTION_DAYS"]
+        self.parar, self.rclone = parar, rclone
+        self.estado = estado or ruta_estado()
+        self.primera, self.intervalo, self.reintento = primera, intervalo, reintento
+        self._aplicar = aplicar
+        self.avisado = False
+
+    def espera_inicial(self, ahora=None):
+        ahora = time.time() if ahora is None else ahora
+        ultima = leer_ultima_retencion(self.estado)
+        if ultima is None:
+            return self.primera
+        return max(self.primera, ultima + self.intervalo - ahora)
+
+    def pasada(self):
+        """Una pasada de retención. Devuelve la espera hasta la siguiente."""
+        try:
+            res = self._aplicar(self.remoto, self.dias, rclone=self.rclone)
+        except (ErrorRclone, OSError, subprocess.SubprocessError, ValueError) as e:
+            print(f"[retención] fallo: {e}", file=sys.stderr, flush=True)
+            if not self.avisado:
+                avisar(f"no se pudo aplicar la retención en Drive: {e}")
+                self.avisado = True
+            return self.reintento
+        self.avisado = False
+        guardar_ultima_retencion(self.estado, time.time())
+        print(f"[retención] {res['total']} clips en Drive; borrados "
+              f"{res['viejos'] if res['borrado'] else 0} con más de {self.dias} días "
+              f"({res['bytes'] / 1e6:.1f} MB)", file=sys.stderr, flush=True)
+        return self.intervalo
+
+    def run(self):
+        espera = self.espera_inicial()
+        while not self.parar.wait(espera):
+            espera = self.pasada()
+
+
+def tamano_humano(n):
+    for unidad in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1024 or unidad == "TB":
+            return f"{n:.0f} {unidad}" if unidad == "B" else f"{n:.1f} {unidad}"
+        n /= 1024
+
+
+def comando_status(cfg, rclone="rclone"):
+    """Muestra el espacio usado en Drive, los clips vencidos y la cola local."""
+    remoto, dias = cfg["RCLONE_REMOTE"], cfg["RETENTION_DAYS"]
+    print(f"Drive: {remoto}")
+    try:
+        archivos = listar_remoto(remoto, rclone)
+    except ErrorRclone as e:
+        print(f"  [FALLA] no se pudo listar: {e}")
+        return 1
+    ahora = time.time()
+    vencidos = [a for a in archivos if a["mtime"] < ahora - dias * 86400]
+    print(f"  clips         : {len(archivos)} ({tamano_humano(sum(a['bytes'] for a in archivos))})")
+    if archivos:
+        masviejo = min(a["mtime"] for a in archivos)
+        print(f"  el más antiguo: hace {(ahora - masviejo) / 86400:.1f} días")
+    print(f"  retención     : {dias} días; vencidos {len(vencidos)} "
+          f"({tamano_humano(sum(a['bytes'] for a in vencidos))}) se borrarán en la "
+          "próxima pasada")
+    r = _rclone(["about", remoto, "--json"], rclone, timeout=60)
+    if r.returncode == 0:
+        try:
+            a = json.loads(r.stdout)
+            print(f"  cuenta        : usado {tamano_humano(a['used'])} de "
+                  f"{tamano_humano(a['total'])}; libre {tamano_humano(a['free'])}")
+        except (KeyError, ValueError):
+            pass
+    ultima = leer_ultima_retencion(ruta_estado())
+    print("  última pasada : " + (time.strftime("%Y-%m-%d %H:%M", time.localtime(ultima))
+                                  if ultima else "nunca"))
+    carpeta = os.path.expanduser(cfg["CLIPS_DIR"])
+    cola = listar_cola(carpeta, espera=0)
+    peso = sum(os.path.getsize(c) for c in cola if os.path.exists(c))
+    print(f"Cola local: {carpeta}")
+    print(f"  pendientes    : {len(cola)} ({tamano_humano(peso)} de "
+          f"{cfg['LOCAL_QUEUE_MAX_MB']} MB de tope)")
+    return 0
+
+
+def comando_retencion(cfg, simular, rclone="rclone"):
+    remoto, dias = cfg["RCLONE_REMOTE"], cfg["RETENTION_DAYS"]
+    try:
+        res = aplicar_retencion(remoto, dias, simular=simular, rclone=rclone)
+    except ErrorRclone as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    print(f"{remoto}: {res['total']} clips; {res['viejos']} con más de {dias} días "
+          f"({tamano_humano(res['bytes'])})")
+    for ruta in res["rutas"]:
+        print(("  se borraría: " if simular else "  borrado: ") + ruta)
+    if simular:
+        print("Simulación: no se borró nada.")
+    else:
+        guardar_ultima_retencion(ruta_estado(), time.time())
+    return 0
 
 
 def ejecutar_servicio(cfg, camaras, buffer=True, detector=True, depurar=False):
@@ -1130,6 +1377,9 @@ def ejecutar_servicio(cfg, camaras, buffer=True, detector=True, depurar=False):
         subidor = SubidorDrive(cfg, parar)
         subidor.start()
         hilos.append(subidor)
+        retencion = RetencionDiaria(cfg, parar)
+        retencion.start()
+        hilos.append(retencion)
     while not parar.is_set() and any(h.is_alive() for h in hilos):
         parar.wait(1)
     parar.set()
@@ -1185,6 +1435,12 @@ def crear_parser():
                    help="limitar a una cámara de CAMERAS")
     p.add_argument("--check", action="store_true",
                    help="validar config, dependencias y respuesta RTSP")
+    p.add_argument("--status", action="store_true",
+                   help="espacio usado en Drive, clips vencidos y cola local")
+    p.add_argument("--retention", action="store_true",
+                   help="aplicar ahora la retención en Drive y salir")
+    p.add_argument("--dry-run", action="store_true",
+                   help="con --retention: mostrar qué se borraría sin borrar")
     p.add_argument("--debug", action="store_true",
                    help="solo detector, imprime el nivel de movimiento de cada "
                         "frame para calibrar MOTION_THRESHOLD")
@@ -1196,8 +1452,14 @@ def main(argv=None):
     try:
         cfg = cargar_config(args.config)
         camaras = seleccionar_camaras(cfg, args.camera)
+        if args.dry_run and not args.retention:
+            raise ConfigError("--dry-run solo se usa junto con --retention")
         if args.check:
             return comando_check(cfg, camaras)
+        if args.status:
+            return comando_status(cfg)
+        if args.retention:
+            return comando_retencion(cfg, args.dry_run)
         ausentes = faltan_dependencias()
         if ausentes:
             raise ConfigError("faltan programas: " + ", ".join(ausentes))
