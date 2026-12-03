@@ -169,8 +169,12 @@ CAMERAS=(
 
 - Todas comparten `CAM_USER` y `CAM_PASS`, así que las cámaras deben usar la misma
   cuenta de cámara de la app Tapo.
-- Cada cámara abre dos conexiones RTSP (`stream1` y `stream2`). Si una cámara
-  rechaza conexiones simultáneas, no se podrá abrir otro visor a la vez.
+- Cada cámara abre dos conexiones RTSP (`stream1` y `stream2`). Medido en una
+  C200: `stream1` acepta **2 conexiones simultáneas** (el servicio ocupa una, así
+  que solo cabe otro visor a la vez) y la tercera se rechaza con "Operation not
+  permitted"; `stream2` aceptó 3 a la vez (no se probó el tope). Las conexiones
+  extra no cortaron al servicio. No se midió si la app Tapo del móvil usa uno de
+  esos cupos. Otros modelos y firmwares pueden variar.
 - Costo medido con una cámara: unos 9 % de un núcleo, 121 MB de RAM y unos 20 MB
   de tmpfs para el buffer de 180 s. Con varias cámaras debería crecer de forma
   lineal, pero **no se ha probado con más de una**.
