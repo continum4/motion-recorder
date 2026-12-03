@@ -144,3 +144,28 @@ class ConfigDetectorTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LogDeEventosTest(unittest.TestCase):
+    def test_el_fin_informa_el_nivel_maximo(self):
+        import io as _io
+        from contextlib import redirect_stderr
+        cfg = {"CAM_PASS": "p", "CAM_USER": "u", "CAM_PORT": 554, "STREAM_DETECT": "s2",
+               "MOTION_THRESHOLD": 8, "MOTION_CONFIRM": 3, "MOTION_END_SECONDS": 5}
+        reloj = iter(i / 5 for i in range(1000))
+        v = mr.VigiladorMovimiento("Sala", "1.1.1.1", cfg, None, reloj=lambda: next(reloj))
+        base = plano()
+        mov = [con_bloque(base, 5 + 6 * (i % 2), 10, 20, 20, 220) for i in range(10)]
+        grande = [con_bloque(base, 5 + 6 * (i % 2), 10, 60, 40, 220) for i in range(3)]
+        frames = [plano()] + mov + grande + mov + [plano()] * 40
+        proc = type("P", (), {"stdout": _io.BytesIO(b"".join(frames))})()
+        err = _io.StringIO()
+        with redirect_stderr(err):
+            v._leer(proc)
+        lineas = [l for l in err.getvalue().splitlines() if "movimiento" in l]
+        self.assertEqual(len(lineas), 2)
+        self.assertIn("INICIO", lineas[0])
+        self.assertIn("FIN", lineas[1])
+        nivel_grande = max(mr.nivel_movimiento(a, b) for a, b in zip(frames, frames[1:]))
+        self.assertIn(f"nivel máximo {nivel_grande}‰", lineas[1])
+        self.assertIn("umbral 8‰", lineas[1])

@@ -710,8 +710,12 @@ class VigiladorMovimiento(SupervisorFFmpeg):
 
     etiqueta = "detector"
 
-    def __init__(self, titulo, ip, cfg, parar, al_evento=None, depurar=False, **kw):
+    def __init__(self, titulo, ip, cfg, parar, al_evento=None, depurar=False,
+                 reloj=time.time, **kw):
         super().__init__(titulo, cfg, parar, **kw)
+        self.reloj = reloj
+        self._niveles = deque(maxlen=2 * cfg["MOTION_CONFIRM"])
+        self._max_evento = 0
         self.url = construir_url(cfg, ip, cfg["STREAM_DETECT"])
         self.detector = DetectorMovimiento(
             cfg["MOTION_THRESHOLD"], cfg["MOTION_CONFIRM"], cfg["MOTION_END_SECONDS"])
@@ -734,9 +738,12 @@ class VigiladorMovimiento(SupervisorFFmpeg):
 
     def _leer(self, proc):
         for frame in leer_frames(proc.stdout):
-            t = time.time()
+            t = self.reloj()
             self._ultimo_frame = t
             nivel, estado, eventos = self.detector.procesar(frame, t)
+            self._niveles.append(nivel)
+            if self.detector.en_evento:
+                self._max_evento = max(self._max_evento, nivel)
             if self.depurar:
                 barra = "#" * min(nivel // 4, 40)
                 marca = "EVENTO" if self.detector.en_evento else "      "
@@ -749,10 +756,12 @@ class VigiladorMovimiento(SupervisorFFmpeg):
     def _evento_por_defecto(self, titulo, tipo, t):
         if tipo == "inicio":
             self._inicio_evento = t
+            self._max_evento = max(self._niveles, default=0)
             self.log(f"movimiento INICIO {hora(t)}")
         else:
             dur = t - self._inicio_evento if self._inicio_evento else 0
-            self.log(f"movimiento FIN {hora(t)} (duración {dur:.0f} s)")
+            self.log(f"movimiento FIN {hora(t)} (duración {dur:.0f} s, nivel máximo "
+                     f"{self._max_evento}‰, umbral {self.detector.umbral}‰)")
 
 
 # ---------------------------------------------------------------------------

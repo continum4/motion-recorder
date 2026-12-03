@@ -3,8 +3,9 @@
 Graba clips de video (con audio) cuando una cámara Tapo detecta movimiento y
 los sube a Google Drive con `rclone`. No usa la app ni la nube de TP-Link.
 
-**Estado: Tasks 1 a 7 hechas (config, `--check`, buffer circular, detector, clips, subida, retención y servicio systemd); el resto está planificado.** Ver `PLAN.md` para el diseño y las
-tareas, y `AGENTS.md` para el contexto de trabajo.
+**Estado:** Tasks 1 a 7 hechas y en uso con una cámara (Sala, Tapo C200). Falta la
+calibración con un día completo y la prueba con más cámaras (Task 8). El diseño y
+las tareas están en `PLAN.md`; el contexto para agentes, en `AGENTS.md`.
 
 ## Por qué existe
 
@@ -12,67 +13,124 @@ La cámara de Sala (Tapo C200) no tiene tarjeta SD (las anteriores se dañaron)
 ni Tapo Care. Este servicio guarda los eventos de movimiento en Drive
 (plan de 200 GB, retención de 7 días).
 
+## Cómo funciona
 
-## Requisitos previstos
+```
+cámara ─ stream1 (1080p, audio) ─► buffer de segmentos en RAM (tmpfs) ─┐
+cámara ─ stream2 (baja res.)  ─► detector de movimiento ──► eventos ───┤
+                                                                       ▼
+                       clip MP4 (pre-roll + evento + post-roll) en la cola local
+                                                                       ▼
+                         rclone ─► Google Drive ─► borrado del clip local
+                                          └─► retención diaria (7 días)
+```
 
-- `ffmpeg`
-- `rclone` (con un remoto de Google Drive y client ID propio)
+- **Buffer:** `ffmpeg` copia el video de `stream1` en segmentos `.ts` de unos 10 s
+  y pasa el audio G.711 a AAC. Conserva los últimos `BUFFER_SECONDS`.
+- **Detector:** lee frames en gris de 160x90 a 5 fps de `stream2` y mide qué
+  fracción de la imagen cambia entre frames, compensando cambios de brillo.
+- **Clips:** une los segmentos que cubren el evento sin recodificar. Los eventos
+  cercanos se fusionan en un solo clip. Un clip dura más que la ventana pedida,
+  porque se copian segmentos completos (de 10 a 12 s).
+- **Subida:** `rclone copy` verifica el hash y el clip local se borra solo si la
+  subida salió bien. Sin red o con un fallo de autenticación, el clip queda en la
+  cola y se reintenta con espera creciente.
+- **Retención:** una vez al día se borran de Drive los `.mp4` con más de
+  `RETENTION_DAYS` días y las carpetas vacías.
+
+## Requisitos
+
+- Linux con systemd de usuario
+- `ffmpeg` y `rclone`
 - `python3` (solo biblioteca estándar)
-- systemd de usuario
+- Una cuenta de cámara creada en la app Tapo y el micrófono activo (para el audio)
+
+## Inicio rápido
+
+1. Copia `recorder.conf.example` a `~/.config/motion-recorder/recorder.conf`,
+   ajusta usuario, contraseña e IP, y ejecuta `chmod 600` sobre el archivo.
+2. Configura el remoto de Drive (sección más abajo).
+3. Comprueba: `./motion_recorder.py --check`.
+4. Instala el servicio (sección más abajo).
 
 ## Configuración
 
 Vive fuera del repositorio, en `~/.config/motion-recorder/recorder.conf`
-(`chmod 600`). Ver `recorder.conf.example`.
+(`chmod 600`). Es un subconjunto de bash (`CLAVE=valor` y arreglos) que un
+parser propio lee sin ejecutar nada; no se usa `source`.
+
+| Parámetro | Defecto | Descripción |
+|---|---|---|
+| `CAM_USER`, `CAM_PASS` | obligatorios | Cuenta de cámara de la app Tapo |
+| `CAM_PORT` | 554 | Puerto RTSP |
+| `CAMERAS` | obligatorio | Arreglo de `"Título\|IP"` |
+| `STREAM_MAIN`, `STREAM_DETECT` | `stream1`, `stream2` | Ruta que se graba y ruta que se analiza |
+| `MOTION_THRESHOLD` | 8 | Sensibilidad en ‰ de la imagen que cambia; menor = más sensible |
+| `MOTION_CONFIRM` | 3 | Frames con movimiento (de los últimos 2x) para abrir un evento |
+| `MOTION_END_SECONDS` | 5 | Segundos sin movimiento para cerrarlo |
+| `PRE_ROLL`, `POST_ROLL` | 10, 15 | Segundos incluidos antes y después del evento |
+| `MAX_CLIP_SECONDS` | 120 | Duración máxima de un clip; los eventos largos se trocean |
+| `SEGMENT_SECONDS` | 10 | Duración nominal de los segmentos del buffer |
+| `BUFFER_SECONDS` | 180 | Cuánto se conserva en RAM (mínimo `MAX_CLIP_SECONDS` + 3 segmentos) |
+| `CLIPS_DIR` | `~/.local/share/motion-recorder/clips` | Cola local de clips |
+| `RCLONE_REMOTE` | `gdrive:MotionRecorder` | Remoto y carpeta de destino; nunca la raíz |
+| `RETENTION_DAYS` | 7 | Días que se conservan los clips en Drive |
+| `LOCAL_QUEUE_MAX_MB` | 2048 | Tope de la cola local; al superarlo se borran los más viejos |
+| `NOTIFY_UPLOAD` | 0 | 1 = avisar de cada clip subido |
+| `NO_CLIPS_ALERT_HOURS` | 0 | Avisar si una cámara pasa tantas horas sin clips (0 = no) |
 
 ## Uso
+
 - `./motion_recorder.py --check`: valida la configuración, `ffmpeg`, `rclone`,
-  la respuesta RTSP de cada cámara y el acceso al remoto de Drive.
-- `./motion_recorder.py`: buffer, detector, armado de clips y subida.
+  la respuesta RTSP de cada cámara y el acceso al remoto de Drive. La comprobación
+  RTSP no envía credenciales, así que no prueba usuario y contraseña.
+- `./motion_recorder.py`: buffer, detector, armado de clips, subida y retención.
 - `./motion_recorder.py --status`: espacio usado en Drive, clips vencidos y cola local.
-- `./motion_recorder.py --retention [--dry-run]`: aplica la retención ahora;
-  con `--dry-run` solo muestra qué se borraría.
-- `./motion_recorder.py --debug`: solo el detector, imprime el nivel de
-  movimiento de cada frame para calibrar `MOTION_THRESHOLD`.
-
-Los clips se arman en `CLIPS_DIR` y se suben a
-`RCLONE_REMOTE/<cámara>/AAAA-MM-DD/`. El clip local se borra solo cuando
-`rclone` confirma la subida. Si no hay red o falla la autenticación, el clip
-queda en la cola y se reintenta con espera creciente. `RCLONE_REMOTE` debe
-apuntar a una carpeta concreta (`gdrive:MotionRecorder`), nunca a la raíz.
-
-**Retención.** Una vez al día el servicio borra de Drive los clips `.mp4` con
-más de `RETENTION_DAYS` días y las carpetas que queden vacías. El borrado es
-definitivo (no pasa por la papelera) para liberar espacio. Solo toca `.mp4`
-dentro de `RCLONE_REMOTE`. **Tope local:** si la cola de clips sin subir supera
-`LOCAL_QUEUE_MAX_MB`, se borran los más viejos y se avisa, para no llenar el
-disco.
-
+- `./motion_recorder.py --retention [--dry-run]`: aplica la retención ahora; con
+  `--dry-run` solo muestra qué se borraría.
+- `./motion_recorder.py --debug`: solo el detector, imprime el nivel de cada frame.
+- `--camera NOMBRE` limita cualquiera de ellos a una cámara.
 
 ## Instalar como servicio (systemd de usuario)
+
 ```
 systemctl --user link ~/Projects/motion-recorder/systemd/motion-recorder.service
 systemctl --user enable --now motion-recorder
 systemctl --user status motion-recorder
-journalctl --user -u motion-recorder -f      # logs (sin contraseñas)
+journalctl --user -u motion-recorder -f
 ```
+
 La unidad usa `%h/Projects/motion-recorder/motion_recorder.py`; si clonaste el
 repositorio en otra ruta, edita `ExecStart`. Reinicia solo si el proceso falla
-(`Restart=on-failure`). Si se agotan los intentos de autenticación con la cámara
+(`Restart=on-failure`). Si se agotan los intentos de autenticación con la cámara,
 el programa termina sin error y no se reinicia, para no bloquearla. Para que
 arranque sin abrir sesión (mini PC): `loginctl enable-linger $USER`.
 
-**Límite conocido:** mientras corre, la contraseña de la cámara es visible en la
-línea de comando de `ffmpeg` (`ps`, `systemctl status`) para los usuarios del
-equipo. Al compartir la salida de esos comandos, enmascárala.
+Para quitarlo: `systemctl --user disable --now motion-recorder` y
+`systemctl --user unlink motion-recorder`.
 
-Notificaciones opcionales en `recorder.conf`: `NOTIFY_UPLOAD=1` avisa de cada
-clip subido y `NO_CLIPS_ALERT_HOURS=24` avisa si una cámara pasa ese tiempo sin
-generar clips.
+## Calibrar la sensibilidad
+
+El servicio registra cada evento con su nivel máximo:
+
+```
+journalctl --user -u motion-recorder | grep "movimiento"
+... movimiento FIN 16:36:33 (duración 8 s, nivel máximo 80‰, umbral 8‰)
+```
+
+- En Sala medimos reposo de 0 a 2 ‰ y una persona pasando de 27 a 80 ‰.
+- Si hay falsas alarmas (luces, persianas, mascotas), revisa el nivel máximo de
+  esos eventos y sube `MOTION_THRESHOLD` por encima de ellos.
+- Si se escapan movimientos reales, bájalo. Usa `--debug` para ver el nivel de
+  cada frame (con el servicio parado, o la cámara tendrá más conexiones abiertas).
+- Los cambios de brillo global (encender una luz) se compensan y un cambio de más
+  del 60 % de la imagen se trata como luz y se ignora.
 
 ## Configurar Google Drive (client ID propio)
+
 El client ID compartido de rclone se retira durante 2026, así que hace falta uno
 propio.
+
 1. En <https://console.cloud.google.com/> crea un proyecto y activa la
    **Google Drive API**.
 2. En *Google Auth Platform* configura la pantalla de consentimiento (tipo
@@ -90,10 +148,70 @@ propio.
    pega el client ID y el secreto y elige el scope `drive.file` (solo acceso a
    los archivos que crea la aplicación). `root_folder_id` es una opción
    avanzada: déjala vacía. Usa ese nombre en `RCLONE_REMOTE`
-   (`motion:MotionRecorder`).
+   (`motion:TapoCameras`).
 5. En una máquina sin navegador, ejecuta `rclone authorize "drive" "<token>"`
    desde otra máquina y pega el resultado.
 6. Comprueba con `./motion_recorder.py --check`.
+
+Con `drive.file` el remoto solo ve lo que él mismo creó. Si ya tienes archivos
+creados por otro client ID, ese remoto no los verá.
+
+## Varias cámaras
+
+Añade una línea por cámara a `CAMERAS` y reinicia el servicio:
+
+```
+CAMERAS=(
+    "Sala|192.168.1.12"
+    "Cocina|192.168.1.13"
+)
+```
+
+- Todas comparten `CAM_USER` y `CAM_PASS`, así que las cámaras deben usar la misma
+  cuenta de cámara de la app Tapo.
+- Cada cámara abre dos conexiones RTSP (`stream1` y `stream2`). Si una cámara
+  rechaza conexiones simultáneas, no se podrá abrir otro visor a la vez.
+- Costo medido con una cámara: unos 9 % de un núcleo, 121 MB de RAM y unos 20 MB
+  de tmpfs para el buffer de 180 s. Con varias cámaras debería crecer de forma
+  lineal, pero **no se ha probado con más de una**.
+- Los clips van a `RCLONE_REMOTE/<cámara>/AAAA-MM-DD/`.
+- Las cámaras que solo se alcanzan por el protocolo propio de Tapo (`tapo://`,
+  que usa la contraseña de la nube de Tapo y no la de la cuenta de cámara) tendrían
+  que pasar por un relé como go2rtc. El programa no lo soporta hoy: espera una
+  URL RTSP directa a la cámara.
+
+## Migrar a otra máquina (mini PC)
+
+1. Instala `ffmpeg`, `rclone` y `python3`, y clona el repositorio.
+2. Copia `recorder.conf` a `~/.config/motion-recorder/` y ajusta las IP si cambian.
+3. Autoriza `rclone` en la máquina nueva (con `rclone authorize` desde otra si no
+   tiene navegador) con el mismo client ID. Cada equipo tiene su propio token.
+4. `./motion_recorder.py --check` y luego instala el servicio con
+   `loginctl enable-linger $USER` para que arranque sin sesión.
+5. No ejecutes el servicio en las dos máquinas a la vez con la misma carpeta de
+   destino: se duplicarían los clips.
+
+## Seguridad
+
+- La configuración y los secretos viven fuera del repositorio. Nada imprime la
+  contraseña en logs ni en mensajes, y el parser del config no ejecuta código.
+- **Límite conocido:** mientras corre, la contraseña de la cámara es visible en la
+  línea de comando de `ffmpeg` (`ps`, `systemctl status`) para los usuarios del
+  equipo. Al compartir la salida de esos comandos, enmascárala. Una solución
+  posible es un relé local (go2rtc) que evite pasar la contraseña a `ffmpeg`.
+- Con el scope `drive.file` y una carpeta de destino obligatoria, la retención no
+  puede borrar nada fuera de `RCLONE_REMOTE`, y solo toca archivos `.mp4`.
+- El borrado de la retención es definitivo (sin papelera de Drive).
+
+## Pruebas
+
+```
+python3 -m unittest discover -s tests
+```
+
+Cubren el parser, el detector con frames sintéticos, el armado de clips con
+`ffmpeg`, la subida (con un `rclone` falso y con una carpeta local), la retención
+y la unidad de systemd. No requieren cámara ni Drive.
 
 ## Licencia
 

@@ -148,6 +148,12 @@ Piezas:
 - Objetivo: calibrar el umbral con un día real de uso, completar el README
   (instalación, parámetros, migración a mini PC), probar con una segunda cámara
   RTSP midiendo CPU y RAM, y documentar cómo añadir cámaras `tapo:` vía go2rtc.
+- Avance: README completo (parámetros, calibración, varias cámaras, migración a
+  mini PC, seguridad) y el log de cada evento incluye su nivel máximo y el umbral.
+  Medido con una cámara: 9 % de un núcleo, 121 MB de RAM, 20 MB de tmpfs.
+  Pendiente: calibrar con un día real y con persiana o sombra, y probar una segunda
+  cámara (todas comparten `CAM_USER` y `CAM_PASS`; si las cuentas difieren hay que
+  añadir credenciales por cámara).
 - Demo: se añaden dos cámaras más a `CAMERAS` y todas graban clips tras reiniciar
   el servicio.
 
