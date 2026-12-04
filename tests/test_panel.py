@@ -131,6 +131,20 @@ class EventosTest(unittest.TestCase):
         self.assertEqual(ev[0]["t"], 1700000000)
 
 
+class TopeEventosTest(unittest.TestCase):
+    def test_una_camara_ruidosa_no_recorta_a_las_demas(self):
+        lineas = []
+        for i in range(panel.MAX_EVENTOS_CAMARA + 50):
+            lineas.append({"__REALTIME_TIMESTAMP": str(1700000000000000 + i * 1000000),
+                           "MESSAGE": f"[Entrada] movimiento FIN 08:00:00 (duración 1 s, nivel máximo 11‰, umbral 8‰)"})
+        lineas.insert(0, {"__REALTIME_TIMESTAMP": "1690000000000000",
+                          "MESSAGE": "[Sala] movimiento FIN 07:00:00 (duración 3 s, nivel máximo 40‰, umbral 8‰)"})
+        ev = panel.leer_eventos(journal="\n".join(json.dumps(l) for l in lineas))
+        self.assertEqual(sum(e["camara"] == "Entrada" for e in ev), panel.MAX_EVENTOS_CAMARA)
+        self.assertEqual(sum(e["camara"] == "Sala" for e in ev), 1)
+        self.assertEqual([e["t"] for e in ev], sorted(e["t"] for e in ev))
+
+
 class ServidorTest(unittest.TestCase):
     """Servidor real en un puerto libre, con 'Drive' en una carpeta local."""
 
@@ -193,7 +207,8 @@ class ServidorTest(unittest.TestCase):
         self.assertEqual(r.status, 421)
 
     def test_estaticos_solo_lista_cerrada(self):
-        self.assertEqual(self.pedir("GET", "/static/app.js")[0].status, 200)
+        for nombre in ("app.js", "tema.js", "styles.css"):
+            self.assertEqual(self.pedir("GET", f"/static/{nombre}")[0].status, 200, nombre)
         for ruta in ("/static/../panel.py", "/static/panel.py", "/static/%2e%2e/panel.py"):
             self.assertEqual(self.pedir("GET", ruta)[0].status, 404, ruta)
 
@@ -257,51 +272,68 @@ class ServidorTest(unittest.TestCase):
             with open(ruta, "wb") as f:
                 f.write(b"x" * 100)
 
-    def borrar(self, rutas, cabeceras=None):
-        r, datos = self.pedir("POST", "/api/clips/borrar", json.dumps({"rutas": rutas}),
+    def borrar(self, cuerpo, cabeceras=None):
+        if isinstance(cuerpo, str):
+            cuerpo = {"ruta": cuerpo}
+        r, datos = self.pedir("POST", "/api/clips/borrar", json.dumps(cuerpo),
                               cabeceras if cabeceras is not None else {"X-Panel": "1"})
         return r.status, (json.loads(datos) if datos else None)
 
     @unittest.skipUnless(HAY_RCLONE, "requiere rclone")
-    def test_borra_solo_los_pedidos_y_limpia_carpetas(self):
-        self.crear_clips("Sala_20261204_110000.mp4", "Sala_20261204_120000.mp4")
+    def test_borra_solo_el_pedido_y_no_toca_carpetas(self):
+        self.crear_clips("Sala_20261204_110000.mp4")
         otro = os.path.join(self.remoto, "Entrada", "2026-12-03", "Entrada_20261203_080000.mp4")
         os.makedirs(os.path.dirname(otro))
         with open(otro, "wb") as f:
             f.write(b"y")
-        codigo, r = self.borrar(["Sala/2026-12-04/Sala_20261204_110000.mp4",
-                                 "Entrada/2026-12-03/Entrada_20261203_080000.mp4"])
-        self.assertEqual(codigo, 200, r)
-        self.assertEqual(len(r["borrados"]), 2)
+        codigo, r = self.borrar("Entrada/2026-12-03/Entrada_20261203_080000.mp4")
+        self.assertEqual((codigo, r["ruta"]), (200, "Entrada/2026-12-03/Entrada_20261203_080000.mp4"))
+        self.assertFalse(os.path.exists(otro))
+        # La carpeta vacía se queda: la quita la retención, no el panel
+        # (así no se borra una carpeta en la que el servicio esté subiendo).
+        self.assertTrue(os.path.isdir(os.path.dirname(otro)))
         quedan = sorted(os.listdir(os.path.join(self.remoto, "Sala", "2026-12-04")))
-        self.assertEqual(quedan, ["Sala_20261204_100000.mp4", "Sala_20261204_120000.mp4"])
-        self.assertFalse(os.path.exists(os.path.join(self.remoto, "Entrada")))
-        self.assertTrue(os.path.isdir(self.remoto))
-        r, datos = self.pedir("GET", "/api/clips")
+        self.assertEqual(quedan, ["Sala_20261204_100000.mp4", "Sala_20261204_110000.mp4"])
+        r, datos = self.pedir("GET", "/api/clips")     # la caché ya lo excluye
         self.assertEqual(len(json.loads(datos)["clips"]), 2)
-        self.assertEqual([n for n in os.listdir(mr.carpeta_entradas()) if n.startswith("borrar-")], [])
 
     @unittest.skipUnless(HAY_RCLONE, "requiere rclone")
     def test_no_borra_rutas_fuera_del_listado(self):
         ajeno = os.path.join(self.remoto, "notas.txt")
         with open(ajeno, "w") as f:
             f.write("no tocar")
-        codigo, r = self.borrar(["notas.txt", "../conf/recorder.conf", "Sala/2026-12-04/x.mp4"])
-        self.assertEqual(codigo, 404)
+        for ruta in ("notas.txt", "../conf/recorder.conf", "Sala/2026-12-04/x.mp4",
+                     "Sala/2026-12-04/*.mp4", "/etc/passwd"):
+            self.assertEqual(self.borrar(ruta)[0], 404, ruta)
         self.assertTrue(os.path.exists(ajeno))
         self.assertTrue(os.path.exists(self.ruta_conf))
-        codigo, r = self.borrar(["Sala/2026-12-04/Sala_20261204_100000.mp4", "notas.txt"])
-        self.assertEqual((codigo, len(r["borrados"]), r["rechazados"]), (200, 1, ["notas.txt"]))
-        self.assertTrue(os.path.exists(ajeno))
+        self.assertTrue(os.path.exists(os.path.join(
+            self.remoto, "Sala", "2026-12-04", "Sala_20261204_100000.mp4")))
 
-    def test_borrado_exige_cabecera_y_formato(self):
-        self.assertEqual(self.borrar(["a"], cabeceras={})[0], 403)
-        for cuerpo in ({}, {"rutas": "a"}, {"rutas": []}, {"rutas": [1]}):
-            r, _ = self.pedir("POST", "/api/clips/borrar", json.dumps(cuerpo), {"X-Panel": "1"})
-            self.assertEqual(r.status, 400, cuerpo)
-        r, _ = self.pedir("POST", "/api/clips/borrar",
-                          json.dumps({"rutas": ["a"] * (panel.MAX_BORRAR + 1)}), {"X-Panel": "1"})
-        self.assertEqual(r.status, 413)
+    @unittest.skipUnless(HAY_RCLONE, "requiere rclone")
+    def test_clip_que_ya_no_existe_da_404_y_sale_de_la_lista(self):
+        ruta = "Sala/2026-12-04/Sala_20261204_100000.mp4"
+        self.pedir("GET", "/api/clips")                  # queda en caché
+        os.remove(os.path.join(self.remoto, ruta))       # lo borra otro (p. ej. la retención)
+        self.assertEqual(self.borrar(ruta)[0], 404)
+        r, datos = self.pedir("GET", "/api/clips")
+        self.assertEqual(json.loads(datos)["clips"], [])
+
+    def test_borrado_exige_cabecera_y_un_solo_clip(self):
+        self.assertEqual(self.borrar("a", cabeceras={})[0], 403)
+        for cuerpo in ({}, {"ruta": ""}, {"ruta": 1}, {"ruta": None},
+                       {"rutas": ["Sala/2026-12-04/Sala_20261204_100000.mp4"]}):
+            self.assertEqual(self.borrar(cuerpo)[0], 400, cuerpo)
+
+    def test_error_de_rclone_se_informa(self):
+        falso = os.path.join(self.d, "rclone_falso")
+        with open(falso, "w") as f:
+            f.write("#!/bin/sh\necho 'oauth2: invalid_grant' >&2\nexit 1\n")
+        os.chmod(falso, 0o755)
+        self.panel.rclone = falso
+        codigo, r = self.borrar("Sala/2026-12-04/Sala_20261204_100000.mp4")
+        self.assertEqual(codigo, 502)
+        self.assertIn("auth", r["error"])
 
     def test_imagen_de_camara_desconocida(self):
         self.assertEqual(self.pedir("GET", "/api/imagen/Cocina")[0].status, 404)

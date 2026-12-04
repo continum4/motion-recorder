@@ -30,13 +30,14 @@ import motion_recorder as mr
 
 RAIZ = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(RAIZ, "panel_web")
-ESTATICOS = {"index.html", "app.js", "styles.css"}
+ESTATICOS = {"index.html", "app.js", "tema.js", "styles.css"}
 COOKIE = "mr_panel"
 SERVICIO = "motion-recorder"
 CACHE_CLIPS = 30        # s
 CACHE_IMAGEN = 5        # s
-MAX_CUERPO = 256 * 1024  # bytes de un POST
-MAX_BORRAR = 1000       # clips por petición de borrado
+MAX_CUERPO = 64 * 1024  # bytes de un POST
+MAX_EVENTOS_CAMARA = 500  # eventos por cámara que devuelve /api/eventos
+TIMEOUT_BORRAR = 120    # s para borrar un clip
 
 # Claves que el panel puede leer y modificar (nunca credenciales).
 ESCALARES = ("MOTION_THRESHOLD", "MOTION_CONFIRM", "MOTION_END_SECONDS",
@@ -252,7 +253,14 @@ def leer_eventos(horas=24, journal=None):
                 if ev["camara"] == m["cam"] and ev["clip"] is None:
                     ev["clip"] = m["nombre"]
                     break
-    return eventos[-300:]
+    # Tope por cámara (no global): una cámara ruidosa no recorta a las demás.
+    cuenta, recorte = {}, []
+    for ev in reversed(eventos):
+        n = cuenta.get(ev["camara"], 0)
+        if n < MAX_EVENTOS_CAMARA:
+            cuenta[ev["camara"]] = n + 1
+            recorte.append(ev)
+    return recorte[::-1]
 
 
 def estado_servicio():
@@ -325,45 +333,35 @@ class Panel:
                     return c["bytes"]
         return None
 
-    def borrar_clips(self, rutas):
-        """Manda a la papelera de Drive los clips indicados.
+    def borrar_clip(self, ruta):
+        """Manda a la papelera de Drive un clip del listado.
 
-        Solo acepta rutas que estén en el listado actual de clips. Devuelve
-        (borrados, rechazados).
+        Devuelve True si lo borró y False si no está en Drive (ya se borró o la
+        ruta no es un clip). Solo acepta rutas del listado de `clips()` y usa
+        `rclone deletefile`, que no interpreta comodines. No borra carpetas: la
+        retención diaria quita las vacías, así no se pisa con una subida en curso.
         """
-        validas = {c["ruta"] for c in self.clips(forzar=True)["clips"]}
-        pedidas = list(dict.fromkeys(rutas))
-        aceptadas = [r for r in pedidas if r in validas]
-        rechazadas = [r for r in pedidas if r not in validas]
-        if not aceptadas:
-            return [], rechazadas
-        cfg = self.cfg()
-        remoto = cfg["RCLONE_REMOTE"]
-        lista = os.path.join(mr.carpeta_entradas(), f"borrar-{os.getpid()}-{threading.get_ident()}.txt")
-        fd = os.open(lista, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, "".join(r + "\n" for r in aceptadas).encode("utf-8"))
-        finally:
-            os.close(fd)
-        try:
-            r = subprocess.run(
-                [self.rclone, "delete", remoto, "--files-from-raw", lista,
-                 "--drive-use-trash=true", "--ask-password=false"],
-                capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
-        finally:
-            mr.borrar_entrada(lista)
-        if r.returncode != 0:
+        if self.tamano_clip(ruta) is None:
+            return False
+        remoto = self.cfg()["RCLONE_REMOTE"].rstrip("/") + "/" + ruta
+        r = subprocess.run([self.rclone, "deletefile", remoto, "--drive-use-trash=true",
+                            "--ask-password=false"],
+                           capture_output=True, text=True, timeout=TIMEOUT_BORRAR,
+                           stdin=subprocess.DEVNULL)
+        if r.returncode not in (0, 4):           # 4 = el archivo ya no existe
             ultima = (r.stderr.strip().splitlines() or ["sin detalle"])[-1][:200]
             raise mr.ErrorRclone(mr.clasificar_error_rclone(r.stderr), ultima)
-        subprocess.run([self.rclone, "rmdirs", remoto, "--leave-root",
-                        "--drive-use-trash=true", "--ask-password=false"],
-                       capture_output=True, timeout=300, stdin=subprocess.DEVNULL)
-        quedan = {c["ruta"] for c in self.clips(forzar=True)["clips"]}
-        borrados = [r for r in aceptadas if r not in quedan]
-        print(f"[panel] {len(borrados)} clips enviados a la papelera de Drive: "
-              f"{', '.join(os.path.basename(r) for r in borrados[:10])}"
-              f"{' …' if len(borrados) > 10 else ''}", file=sys.stderr, flush=True)
-        return borrados, rechazadas
+        with self._lock:                          # quitarlo del listado en caché
+            t, datos = self._clips
+            if datos is not None:
+                quedan = [c for c in datos["clips"] if c["ruta"] != ruta]
+                datos = dict(datos, clips=quedan, total_bytes=sum(c["bytes"] for c in quedan))
+                self._clips = (t, datos)
+        if r.returncode == 4:
+            return False
+        print(f"[panel] clip enviado a la papelera de Drive: {os.path.basename(ruta)}",
+              file=sys.stderr, flush=True)
+        return True
 
     def imagen(self, titulo):
         with self._lock:
@@ -495,6 +493,10 @@ class Manejador(BaseHTTPRequestHandler):
             return self._error(502, f"rclone: {e}")
         except ValueError:
             return self._error(400, "parámetro inválido")
+        except subprocess.TimeoutExpired:
+            return self._error(504, "tiempo de espera agotado")
+        except (OSError, subprocess.SubprocessError) as e:
+            return self._error(500, f"error interno: {e.__class__.__name__}")
         self._error(404, "no encontrado")
 
     def _estatico(self, nombre):
@@ -596,19 +598,20 @@ class Manejador(BaseHTTPRequestHandler):
                 return self._error(400, str(e))
             return self._json({"ok": True, "config": config_publica(cfg)})
         if url.path == "/api/clips/borrar":
-            rutas = datos.get("rutas") if isinstance(datos, dict) else None
-            if (not isinstance(rutas, list) or not rutas
-                    or not all(isinstance(r, str) for r in rutas)):
-                return self._error(400, "se esperaba una lista de rutas")
-            if len(rutas) > MAX_BORRAR:
-                return self._error(413, f"máximo {MAX_BORRAR} clips por vez")
+            ruta = datos.get("ruta") if isinstance(datos, dict) else None
+            if not isinstance(ruta, str) or not ruta:
+                return self._error(400, "se esperaba la ruta de un clip")
             try:
-                borrados, rechazados = self.panel.borrar_clips(rutas)
+                borrado = self.panel.borrar_clip(ruta)
             except mr.ErrorRclone as e:
                 return self._error(502, f"rclone: {e}")
-            if rechazados and not borrados:
-                return self._error(404, "ninguno de esos clips está en Drive")
-            return self._json({"ok": True, "borrados": borrados, "rechazados": rechazados})
+            except subprocess.TimeoutExpired:
+                return self._error(504, "Drive tardó demasiado en responder")
+            except (mr.ConfigError, OSError, subprocess.SubprocessError) as e:
+                return self._error(500, f"no se pudo eliminar: {e}")
+            if not borrado:
+                return self._error(404, "el clip ya no está en Drive")
+            return self._json({"ok": True, "ruta": ruta})
         if url.path == "/api/reiniciar":
             try:
                 r = subprocess.run(["systemctl", "--user", "restart", SERVICIO],
