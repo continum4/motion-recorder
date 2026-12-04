@@ -57,14 +57,16 @@ class LimpiezaTest(unittest.TestCase):
 
 class ComandoTest(unittest.TestCase):
     def test_comando(self):
-        cmd = mr.comando_ffmpeg(cfg_base(), "rtsp://x", "/run/b")
+        cmd = mr.comando_ffmpeg(cfg_base(), "/run/e.ffconcat", "/run/b")
         self.assertIn("-c:v", cmd)
         self.assertEqual(cmd[cmd.index("-c:v") + 1], "copy")
         self.assertEqual(cmd[cmd.index("-c:a") + 1], "aac")
         self.assertEqual(cmd[cmd.index("-use_wallclock_as_timestamps") + 1], "1")
         self.assertLess(cmd.index("-use_wallclock_as_timestamps"), cmd.index("-i"))
         self.assertEqual(cmd[cmd.index("-segment_time") + 1], "10")
-        self.assertEqual(cmd[cmd.index("-rtsp_transport") + 1], "tcp")
+        self.assertEqual(cmd[cmd.index("-i") + 1], "/run/e.ffconcat")
+        self.assertEqual(cmd[cmd.index("-f") + 1], "concat")
+        self.assertNotIn("rtsp://", " ".join(cmd))
         self.assertTrue(cmd[-1].startswith("/run/b/%Y%m%d_%H%M%S"))
 
     def test_carpeta_en_runtime_dir_y_privada(self):
@@ -133,3 +135,57 @@ class SupervisorTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EntradaPrivadaTest(unittest.TestCase):
+    def setUp(self):
+        self.rt = tempfile.mkdtemp()
+        p = mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": self.rt})
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.rt, True))
+
+    def test_permisos_y_contenido(self):
+        ruta = mr.escribir_entrada("Sala_main", "rtsp://u:p%40ss@10.0.0.5:554/stream1")
+        self.assertEqual(stat.S_IMODE(os.stat(ruta).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(ruta)).st_mode), 0o700)
+        with open(ruta) as f:
+            texto = f.read()
+        self.assertTrue(texto.startswith("ffconcat version 1.0\n"))
+        self.assertIn("file 'rtsp://u:p%40ss@10.0.0.5:554/stream1'\n", texto)
+        self.assertIn("option rtsp_transport tcp\n", texto)
+
+    def test_reescribe_y_corrige_permisos(self):
+        ruta = mr.escribir_entrada("Sala_main", "rtsp://a")
+        os.chmod(ruta, 0o644)
+        ruta2 = mr.escribir_entrada("Sala_main", "rtsp://b")
+        self.assertEqual(ruta, ruta2)
+        self.assertEqual(stat.S_IMODE(os.stat(ruta).st_mode), 0o600)
+        with open(ruta) as f:
+            self.assertIn("rtsp://b", f.read())
+
+    def test_comillas_en_la_ruta_rtsp(self):
+        ruta = mr.escribir_entrada("x", "rtsp://h/it's")
+        with open(ruta) as f:
+            self.assertIn("file 'rtsp://h/it'\\''s'", f.read())
+
+    def test_el_comando_real_no_lleva_la_contrasena(self):
+        cfg = cfg_base()
+        g = mr.GrabadorBuffer("Sala", "10.0.0.5", cfg, threading.Event())
+        v = mr.VigiladorMovimiento("Sala", "10.0.0.5", cfg, threading.Event())
+        for cmd in (g.comando(), v.comando()):
+            self.assertNotIn("p@ss", " ".join(cmd))
+            self.assertNotIn("p%40ss", " ".join(cmd))
+            with open(cmd[cmd.index("-i") + 1]) as f:
+                self.assertIn("p%40ss", f.read())
+
+    def test_se_borra_al_terminar(self):
+        cfg = cfg_base()
+        g = mr.GrabadorBuffer("Sala", "10.0.0.5", cfg, threading.Event(),
+                              espera=lambda n: 0, pausa_auth=0)
+        g.comando()
+        ruta = g.entrada
+        g._comando = lambda: ["sh", "-c", "echo '401 Unauthorized' >&2; exit 1"]
+        with mock.patch.object(mr, "avisar"):
+            g.ejecutar()
+        self.assertFalse(os.path.exists(ruta))

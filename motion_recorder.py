@@ -357,20 +357,64 @@ def carpeta_buffer(titulo):
     return ruta
 
 
-def comando_ffmpeg(cfg, url, carpeta):
+def carpeta_entradas():
+    """Carpeta privada (700, en tmpfs) con las entradas de ffmpeg."""
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    if not base or not os.path.isdir(base):
+        base = f"/tmp/motion-recorder-{os.getuid()}"
+    ruta = os.path.join(base, "motion-recorder", ".entradas")
+    os.makedirs(ruta, mode=0o700, exist_ok=True)
+    os.chmod(ruta, 0o700)
+    return ruta
+
+
+def escribir_entrada(nombre, url, carpeta=None):
+    """Escribe un archivo ffconcat (permisos 600) que apunta a la URL RTSP.
+
+    Así la URL, que lleva la contraseña de la cámara, no aparece en la línea de
+    comando de ffmpeg (visible con `ps` o `systemctl status`). Devuelve la ruta.
+    """
+    carpeta = carpeta or carpeta_entradas()
+    ruta = os.path.join(carpeta, nombre_seguro(nombre) + ".ffconcat")
+    texto = ("ffconcat version 1.0\n" + _linea_concat(url) +
+             "option rtsp_transport tcp\noption timeout 10000000\n")
+    tmp = ruta + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, texto.encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, ruta)
+    return ruta
+
+
+def borrar_entrada(ruta):
+    if not ruta:
+        return
+    try:
+        os.remove(ruta)
+    except FileNotFoundError:
+        pass
+
+
+# ffmpeg lee la URL del archivo ffconcat; las opciones RTSP van dentro de él.
+OPCIONES_ENTRADA = ["-f", "concat", "-safe", "0",
+                    "-protocol_whitelist", "file,rtsp,rtp,tcp,udp"]
+
+
+def comando_ffmpeg(cfg, entrada, carpeta):
     """ffmpeg: video copiado, audio a AAC (MPEG-TS no admite G.711).
 
     Los segmentos cortan en keyframes, así que duran algo más que
-    SEGMENT_SECONDS. La URL con la contraseña es visible en la lista de
-    procesos del mismo usuario mientras corre.
+    SEGMENT_SECONDS. `entrada` es un archivo ffconcat (ver escribir_entrada).
     """
     return [
         "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "warning",
-        "-rtsp_transport", "tcp", "-timeout", "10000000",
         # La C200 entrega timestamps desordenados; con el reloj local el audio
         # y el video salen alineados y sin avisos repetidos.
         "-use_wallclock_as_timestamps", "1",
-        "-i", url, "-map", "0",
+        *OPCIONES_ENTRADA, "-i", entrada, "-map", "0",
         "-c:v", "copy", "-c:a", "aac", "-b:a", "64k",
         "-af", "aresample=async=1:first_pts=0",
         "-f", "segment", "-segment_time", str(cfg["SEGMENT_SECONDS"]),
@@ -457,6 +501,7 @@ class SupervisorFFmpeg:
         self.avisado = False
         self.sin_actividad = 30
         self.stdout = subprocess.DEVNULL
+        self.entrada = None
 
     # --- a implementar por cada tipo de supervisor ---
     def comando(self):
@@ -533,6 +578,12 @@ class SupervisorFFmpeg:
         return time.time() - inicio, estado["auth"]
 
     def ejecutar(self):
+        try:
+            self._ejecutar()
+        finally:
+            borrar_entrada(self.entrada)   # no dejar la URL con la contraseña
+
+    def _ejecutar(self):
         while not self.parar.is_set():
             try:
                 duracion, auth = self._ejecutar_una_vez()
@@ -584,7 +635,8 @@ class GrabadorBuffer(SupervisorFFmpeg):
         self._ultima_limpieza = 0.0
 
     def comando(self):
-        return comando_ffmpeg(self.cfg, self.url, self.carpeta)
+        self.entrada = escribir_entrada(f"{self.titulo}_main", self.url)
+        return comando_ffmpeg(self.cfg, self.entrada, self.carpeta)
 
     def mantenimiento(self):
         ahora = time.time()
@@ -718,12 +770,11 @@ class DetectorMovimiento:
         return nivel, estado, eventos
 
 
-def comando_detector(cfg, url):
+def comando_detector(cfg, entrada):
     """ffmpeg -> frames en gris 160x90 a 5 fps por stdout (sin audio)."""
     return [
         "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "warning",
-        "-rtsp_transport", "tcp", "-timeout", "10000000",
-        "-i", url, "-map", "0:v:0", "-an",
+        *OPCIONES_ENTRADA, "-i", entrada, "-map", "0:v:0", "-an",
         "-vf", f"fps={FPS_DETECCION},scale={ANCHO}:{ALTO}:flags=area,format=gray",
         "-f", "rawvideo", "-pix_fmt", "gray", "-",
     ]
@@ -766,7 +817,8 @@ class VigiladorMovimiento(SupervisorFFmpeg):
         self.negro = DetectorNegro(minutos * 60) if minutos > 0 else None
 
     def comando(self):
-        return comando_detector(self.cfg, self.url)
+        self.entrada = escribir_entrada(f"{self.titulo}_detect", self.url)
+        return comando_detector(self.cfg, self.entrada)
 
     def ultima_actividad(self, inicio):
         return max(inicio, self._ultimo_frame)

@@ -136,8 +136,7 @@ Piezas:
   probada: matar un `ffmpeg` (se relanza solo en menos de 20 s), `restart`, matar
   el proceso principal (systemd lo reinicia en 10 s, sin `ffmpeg` huérfanos) y
   reinicio del PC (arranca solo, 0 reinicios). Sin contraseñas en el journal.
-  Límite conocido: la contraseña RTSP es visible en la línea de comando de
-  `ffmpeg`.
+  La contraseña RTSP ya no es visible en la línea de comando (hoja de ruta, punto 1).
 - Guía: opcionalmente, notificación del último clip subido o alerta si no hay
   clips por un tiempo anormal.
 - Pruebas: reiniciar el servicio, matar `ffmpeg`, reiniciar sesión.
@@ -164,7 +163,9 @@ Piezas:
 - El audio depende de tener el micrófono activo en la app Tapo.
 
 ## Hoja de ruta (acordada con el usuario, en este orden)
-1. **Quitar la contraseña de la línea de comando de `ffmpeg`.**
+1. ~~Quitar la contraseña de la línea de comando de `ffmpeg`~~. **Hecho:** la URL
+   va en un archivo `ffconcat` (600, en tmpfs). go2rtc descartado: su RTSP y su API
+   no piden contraseña desde localhost y la API expone las URL con contraseña.
 2. **Panel web único** con dos vistas: configuración del detector (sensibilidad y
    zonas ignoradas) y visualización de los clips de Drive. Ver las dos secciones
    de ideas más abajo.

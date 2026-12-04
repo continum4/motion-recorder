@@ -133,7 +133,8 @@ class ConfigDetectorTest(unittest.TestCase):
             mr.validar_config(mr.parsear_config(base + "MOTION_THRESHOLD=0\n"))
 
     def test_comando_detector(self):
-        cmd = mr.comando_detector({}, "rtsp://x")
+        cmd = mr.comando_detector({}, "/run/e.ffconcat")
+        self.assertEqual(cmd[cmd.index("-i") + 1], "/run/e.ffconcat")
         self.assertIn("-an", cmd)
         vf = cmd[cmd.index("-vf") + 1]
         self.assertIn("fps=5", vf)

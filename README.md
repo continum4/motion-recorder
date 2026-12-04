@@ -204,10 +204,12 @@ CAMERAS=(
 
 - La configuración y los secretos viven fuera del repositorio. Nada imprime la
   contraseña en logs ni en mensajes, y el parser del config no ejecuta código.
-- **Límite conocido:** mientras corre, la contraseña de la cámara es visible en la
-  línea de comando de `ffmpeg` (`ps`, `systemctl status`) para los usuarios del
-  equipo. Al compartir la salida de esos comandos, enmascárala. Una solución
-  posible es un relé local (go2rtc) que evite pasar la contraseña a `ffmpeg`.
+- La URL RTSP (con la contraseña) no se pasa a `ffmpeg` en la línea de comando:
+  va en un archivo `ffconcat` con permisos 600 dentro de
+  `$XDG_RUNTIME_DIR/motion-recorder/.entradas/` (tmpfs), que se borra al parar.
+  `ps` y `systemctl status` ya no muestran la contraseña. Se descartó un relé
+  go2rtc porque su servidor RTSP y su API no piden contraseña a las conexiones
+  locales, y la API devuelve las URL de las cámaras con la contraseña.
 - Con el scope `drive.file` y una carpeta de destino obligatoria, la retención no
   puede borrar nada fuera de `RCLONE_REMOTE`, y solo toca archivos `.mp4`.
 - El borrado de la retención es definitivo (sin papelera de Drive).

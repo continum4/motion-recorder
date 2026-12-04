@@ -17,8 +17,8 @@ batería. Falta de la Task 8: calibrar con un día real y de noche (revisar
 `journalctl --user -u motion-recorder | grep movimiento`) y la prueba con
 persiana o sombra. **Después, seguir la hoja de ruta de `PLAN.md`.**
 
-Pendiente conocido: la contraseña RTSP es visible en la línea de comando de
-`ffmpeg` (`ps`, `systemctl status`). Es el primer punto de la hoja de ruta.
+La contraseña RTSP ya no aparece en la línea de comando de `ffmpeg`: la URL va en
+un archivo `ffconcat` (600) en `$XDG_RUNTIME_DIR/motion-recorder/.entradas/`.
 
 Al mostrar la salida de `systemctl status` o `ps`, enmascarar siempre la URL
 RTSP (`sed -E 's#(rtsp://[^:/@ ]+:)[^@ ]+@#\1***@#g'`).
