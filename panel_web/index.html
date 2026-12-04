@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>motion-recorder</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>motion-recorder</h1>
+    <nav>
+      <button class="pestana activa" data-vista="detector">Detector</button>
+      <button class="pestana" data-vista="clips">Clips en Drive</button>
+    </nav>
+    <span id="servicio" class="etiqueta">servicio: …</span>
+  </header>
+
+  <main>
+    <section id="vista-detector" class="vista">
+      <div class="barra">
+        <fieldset>
+          <legend>Sensibilidad global</legend>
+          <label>Umbral (‰) <input type="number" id="g-MOTION_THRESHOLD" min="1" max="1000"></label>
+          <label>Frames para confirmar <input type="number" id="g-MOTION_CONFIRM" min="1" max="20"></label>
+          <label>Segundos sin movimiento para cerrar <input type="number" id="g-MOTION_END_SECONDS" min="1" max="120"></label>
+          <label>Pre-roll (s) <input type="number" id="g-PRE_ROLL" min="0" max="60"></label>
+          <label>Post-roll (s) <input type="number" id="g-POST_ROLL" min="0" max="120"></label>
+        </fieldset>
+        <div class="acciones">
+          <button id="guardar" class="principal">Guardar y reiniciar el servicio</button>
+          <span id="mensaje" role="status"></span>
+        </div>
+      </div>
+      <p class="ayuda">Arrastra sobre la imagen para marcar una zona que el detector ignorará
+        (ventana, persiana, tele). Haz clic en una zona para quitarla. Los cambios se aplican al guardar.</p>
+      <div id="camaras" class="rejilla"></div>
+
+      <h2>Eventos de las últimas 24 h</h2>
+      <table id="eventos">
+        <thead><tr><th>Hora</th><th>Cámara</th><th>Duración</th><th>Nivel máximo</th><th>Umbral</th><th>Clip</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <section id="vista-clips" class="vista oculta">
+      <div class="barra">
+        <label>Cámara <select id="filtro-camara"><option value="">Todas</option></select></label>
+        <label>Día <select id="filtro-dia"><option value="">Todos</option></select></label>
+        <button id="actualizar-clips">Actualizar</button>
+        <span id="resumen-clips"></span>
+      </div>
+      <div class="clips">
+        <ul id="lista-clips"></ul>
+        <div class="reproductor">
+          <video id="video" controls preload="none"></video>
+          <p id="video-titulo">Elige un clip de la lista.</p>
+          <a id="video-descargar" class="oculta">Descargar</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <template id="plantilla-camara">
+    <article class="camara">
+      <h3><span class="nombre"></span> <span class="estado etiqueta"></span></h3>
+      <div class="imagen">
+        <img alt="Imagen de la cámara">
+        <canvas class="zonas"></canvas>
+      </div>
+      <canvas class="grafica" width="480" height="90"></canvas>
+      <div class="fila">
+        <label>Umbral propio (‰) <input type="number" class="umbral" min="1" max="1000" placeholder="global"></label>
+        <span class="nivel"></span>
+        <button class="quitar-zonas">Quitar zonas</button>
+      </div>
+    </article>
+  </template>
+</body>
+</html>

@@ -1,0 +1,16 @@
+[Unit]
+Description=motion-recorder: panel web (solo 127.0.0.1)
+Documentation=https://github.com/continum4/motion-recorder
+
+[Service]
+Type=simple
+# Si clonaste el repositorio en otra ruta, ajusta esta línea
+ExecStart=/usr/bin/python3 %h/Projects/motion-recorder/panel.py
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

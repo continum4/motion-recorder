@@ -56,6 +56,7 @@ ESQUEMA = {
     "NOTIFY_UPLOAD": (int, 0),
     "NO_CLIPS_ALERT_HOURS": (int, 0),
     "BLACK_ALERT_MINUTES": (int, 10),
+    "PANEL_PORT": (int, 8790),
 }
 
 
@@ -211,6 +212,8 @@ def validar_config(crudo):
     for clave in ("MOTION_THRESHOLD", "MOTION_CONFIRM", "MOTION_END_SECONDS"):
         if cfg[clave] < 1:
             raise ConfigError(f"{clave} debe ser al menos 1")
+    if not 1024 <= cfg["PANEL_PORT"] <= 65535:
+        raise ConfigError("PANEL_PORT debe estar entre 1024 y 65535")
     if cfg["NOTIFY_UPLOAD"] not in (0, 1):
         raise ConfigError("NOTIFY_UPLOAD debe ser 0 o 1")
     if cfg["RETENTION_DAYS"] < 1:

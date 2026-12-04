@@ -166,7 +166,7 @@ Piezas:
 1. ~~Quitar la contraseña de la línea de comando de `ffmpeg`~~. **Hecho:** la URL
    va en un archivo `ffconcat` (600, en tmpfs). go2rtc descartado: su RTSP y su API
    no piden contraseña desde localhost y la API expone las URL con contraseña.
-2. **Panel web único** con dos vistas: configuración del detector (sensibilidad y
+2. **Hecho (primera versión):** `panel.py` y `panel_web/`. **Panel web único** con dos vistas: configuración del detector (sensibilidad y
    zonas ignoradas) y visualización de los clips de Drive. Ver las dos secciones
    de ideas más abajo.
 3. **Cifrar los clips** con `rclone crypt`.

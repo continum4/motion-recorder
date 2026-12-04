@@ -77,6 +77,9 @@ parser propio lee sin ejecutar nada; no se usa `source`.
 | `RETENTION_DAYS` | 7 | Días que se conservan los clips en Drive |
 | `LOCAL_QUEUE_MAX_MB` | 2048 | Tope de la cola local; al superarlo se borran los más viejos |
 | `NOTIFY_UPLOAD` | 0 | 1 = avisar de cada clip subido |
+| `MOTION_THRESHOLDS` | vacío | Umbral propio por cámara: `"Cámara\|N"` |
+| `MOTION_MASKS` | vacío | Zonas ignoradas: `"Cámara\|x,y,ancho,alto"` en % de la imagen |
+| `PANEL_PORT` | 8790 | Puerto del panel web (solo 127.0.0.1) |
 | `NO_CLIPS_ALERT_HOURS` | 0 | Avisar si una cámara pasa tantas horas sin clips (0 = no) |
 | `BLACK_ALERT_MINUTES` | 10 | Avisar si la imagen pasa tantos minutos en negro, por ejemplo con el modo privacidad (0 = no) |
 
@@ -109,6 +112,35 @@ arranque sin abrir sesión (mini PC): `loginctl enable-linger $USER`.
 
 Para quitarlo: `systemctl --user disable --now motion-recorder` y
 `systemctl --user unlink motion-recorder`.
+
+## Panel web
+
+Panel local (solo `127.0.0.1`) con dos vistas:
+
+- **Detector:** nivel de movimiento en vivo por cámara con la línea del umbral,
+  sensibilidad global y umbral propio por cámara, zonas ignoradas dibujadas
+  sobre la imagen de la cámara y la lista de eventos de las últimas 24 h con su
+  nivel máximo. "Guardar" valida y escribe `recorder.conf` y reinicia el servicio.
+- **Clips en Drive:** los clips por cámara y día, con reproducción en el
+  navegador y descarga.
+
+```
+./panel.py --url        # imprime la URL de acceso (con el token)
+systemctl --user link ~/Projects/motion-recorder/systemd/motion-recorder-panel.service
+systemctl --user enable --now motion-recorder-panel
+```
+
+- Puerto: `PANEL_PORT` (por defecto 8790).
+- Acceso con un token guardado en `~/.config/motion-recorder/panel.token` (600).
+  La primera visita con la URL de `--url` deja una cookie de 30 días. Para
+  invalidar los accesos, borra ese archivo y reinicia el panel.
+- El panel nunca muestra ni devuelve credenciales y solo puede cambiar la
+  sensibilidad, las zonas y el pre/post-roll. Comprueba la cabecera `Host` y
+  rechaza peticiones de otros orígenes.
+- Las imágenes salen del buffer, sin abrir conexiones nuevas con la cámara. Los
+  videos se leen de Drive con `rclone cat` y solo si están en el listado.
+- Para usarlo desde fuera de esta máquina hará falta un túnel con autenticación
+  (pendiente, para la mini PC).
 
 ## Calibrar la sensibilidad
 

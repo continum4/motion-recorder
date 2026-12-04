@@ -1,0 +1,388 @@
+"use strict";
+
+// Panel de motion-recorder. Sin dependencias.
+
+const ESCALARES = ["MOTION_THRESHOLD", "MOTION_CONFIRM", "MOTION_END_SECONDS", "PRE_ROLL", "POST_ROLL"];
+const PUNTOS = 120;            // segundos de historial en la gráfica
+const estado = { config: null, camaras: {}, clips: [] };
+
+const $ = (sel, raiz = document) => raiz.querySelector(sel);
+
+async function api(ruta, opciones = {}) {
+  const r = await fetch(ruta, {
+    credentials: "same-origin",
+    ...opciones,
+    headers: { "X-Panel": "1", ...(opciones.body ? { "Content-Type": "application/json" } : {}) },
+  });
+  let datos = null;
+  try { datos = await r.json(); } catch (_) { /* sin cuerpo JSON */ }
+  if (!r.ok) throw new Error((datos && datos.error) || `HTTP ${r.status}`);
+  return datos;
+}
+
+function mensaje(texto, tipo = "") {
+  const m = $("#mensaje");
+  m.textContent = texto;
+  m.className = tipo;
+}
+
+// ---------------------------------------------------------------- pestañas
+document.addEventListener("DOMContentLoaded", () => {
+  for (const b of document.querySelectorAll(".pestana")) {
+    b.addEventListener("click", () => { location.hash = b.dataset.vista; });
+  }
+  window.addEventListener("hashchange", mostrarVista);
+  mostrarVista();
+  $("#guardar").addEventListener("click", guardar);
+  $("#actualizar-clips").addEventListener("click", () => cargarClips(true));
+  $("#filtro-camara").addEventListener("change", pintarClips);
+  $("#filtro-dia").addEventListener("change", pintarClips);
+  iniciar();
+});
+
+function mostrarVista() {
+  const vista = location.hash === "#clips" ? "clips" : "detector";
+  document.querySelectorAll(".pestana").forEach((x) => x.classList.toggle("activa", x.dataset.vista === vista));
+  document.querySelectorAll(".vista").forEach((v) => v.classList.toggle("oculta", v.id !== `vista-${vista}`));
+  if (vista === "clips" && !estado.clips.length) cargarClips();
+}
+
+async function iniciar() {
+  try {
+    estado.config = await api("/api/config");
+  } catch (e) {
+    mensaje(`No se pudo leer la configuración: ${e.message}`, "error");
+    return;
+  }
+  for (const c of ESCALARES) $(`#g-${c}`).value = estado.config[c];
+  for (const titulo of estado.config.camaras) crearCamara(titulo);
+  setInterval(actualizarEstado, 1000);
+  setInterval(refrescarImagenes, 5000);
+  setInterval(cargarEventos, 30000);
+  actualizarEstado();
+  cargarEventos();
+}
+
+// ---------------------------------------------------------------- cámaras
+function crearCamara(titulo) {
+  const nodo = $("#plantilla-camara").content.firstElementChild.cloneNode(true);
+  $(".nombre", nodo).textContent = titulo;
+  const umbral = $(".umbral", nodo);
+  if (estado.config.umbrales[titulo]) umbral.value = estado.config.umbrales[titulo];
+  const cam = {
+    titulo, nodo, umbral,
+    img: $("img", nodo),
+    lienzo: $("canvas.zonas", nodo),
+    grafica: $("canvas.grafica", nodo),
+    zonas: (estado.config.mascaras[titulo] || []).map((z) => z.slice()),
+    historial: [],
+    arrastre: null,
+  };
+  estado.camaras[titulo] = cam;
+  $("#camaras").appendChild(nodo);
+
+  cam.img.addEventListener("load", () => pintarZonas(cam));
+  cam.img.addEventListener("error", () => pintarZonas(cam));
+  umbral.addEventListener("input", () => pintarGrafica(cam));
+  $(".quitar-zonas", nodo).addEventListener("click", () => { cam.zonas = []; pintarZonas(cam); });
+  prepararDibujo(cam);
+  refrescarImagen(cam);
+  new ResizeObserver(() => pintarZonas(cam)).observe(cam.lienzo);
+}
+
+function refrescarImagen(cam) {
+  cam.img.src = `/api/imagen/${encodeURIComponent(cam.titulo)}?t=${Date.now()}`;
+}
+function refrescarImagenes() {
+  if ($("#vista-detector").classList.contains("oculta")) return;
+  Object.values(estado.camaras).forEach(refrescarImagen);
+}
+
+function umbralDe(cam) {
+  const propio = parseInt(cam.umbral.value, 10);
+  return Number.isFinite(propio) ? propio : parseInt($("#g-MOTION_THRESHOLD").value, 10) || 0;
+}
+
+// --- zonas ignoradas (en % de la imagen, enteros 0-100)
+function posicion(cam, ev) {
+  const r = cam.lienzo.getBoundingClientRect();
+  return {
+    x: Math.min(100, Math.max(0, ((ev.clientX - r.left) / r.width) * 100)),
+    y: Math.min(100, Math.max(0, ((ev.clientY - r.top) / r.height) * 100)),
+  };
+}
+
+function prepararDibujo(cam) {
+  const c = cam.lienzo;
+  c.addEventListener("pointerdown", (ev) => {
+    c.setPointerCapture(ev.pointerId);
+    cam.arrastre = { inicio: posicion(cam, ev), fin: posicion(cam, ev) };
+  });
+  c.addEventListener("pointermove", (ev) => {
+    if (!cam.arrastre) return;
+    cam.arrastre.fin = posicion(cam, ev);
+    pintarZonas(cam);
+  });
+  c.addEventListener("pointerup", (ev) => {
+    if (!cam.arrastre) return;
+    const { inicio } = cam.arrastre;
+    const fin = posicion(cam, ev);
+    cam.arrastre = null;
+    if (Math.abs(fin.x - inicio.x) < 1 && Math.abs(fin.y - inicio.y) < 1) {
+      // clic: quitar la zona que contiene el punto (la última dibujada primero)
+      for (let i = cam.zonas.length - 1; i >= 0; i--) {
+        const [x, y, w, h] = cam.zonas[i];
+        if (fin.x >= x && fin.x <= x + w && fin.y >= y && fin.y <= y + h) {
+          cam.zonas.splice(i, 1);
+          break;
+        }
+      }
+    } else {
+      const x = Math.floor(Math.min(inicio.x, fin.x));
+      const y = Math.floor(Math.min(inicio.y, fin.y));
+      const w = Math.max(1, Math.min(100 - x, Math.ceil(Math.max(inicio.x, fin.x)) - x));
+      const h = Math.max(1, Math.min(100 - y, Math.ceil(Math.max(inicio.y, fin.y)) - y));
+      cam.zonas.push([x, y, w, h]);
+    }
+    pintarZonas(cam);
+  });
+}
+
+function pintarZonas(cam) {
+  const c = cam.lienzo;
+  const escala = window.devicePixelRatio || 1;
+  c.width = Math.round(c.clientWidth * escala);
+  c.height = Math.round(c.clientHeight * escala);
+  const g = c.getContext("2d");
+  g.clearRect(0, 0, c.width, c.height);
+  const rect = ([x, y, w, h]) => [x * c.width / 100, y * c.height / 100, w * c.width / 100, h * c.height / 100];
+  g.lineWidth = 2 * escala;
+  for (const z of cam.zonas) {
+    g.fillStyle = "rgba(220, 38, 38, 0.35)";
+    g.strokeStyle = "rgba(220, 38, 38, 0.9)";
+    g.fillRect(...rect(z));
+    g.strokeRect(...rect(z));
+  }
+  if (cam.arrastre) {
+    const { inicio: a, fin: b } = cam.arrastre;
+    g.setLineDash([6 * escala, 4 * escala]);
+    g.strokeStyle = "#fff";
+    g.strokeRect(...rect([Math.min(a.x, b.x), Math.min(a.y, b.y), Math.abs(b.x - a.x), Math.abs(b.y - a.y)]));
+    g.setLineDash([]);
+  }
+}
+
+// --- estado en vivo y gráfica
+async function actualizarEstado() {
+  let datos;
+  try {
+    datos = await api("/api/estado");
+  } catch (_) {
+    $("#servicio").textContent = "panel sin conexión";
+    $("#servicio").className = "etiqueta mal";
+    return;
+  }
+  const s = $("#servicio");
+  s.textContent = `servicio: ${datos.servicio}`;
+  s.className = `etiqueta ${datos.servicio === "active" ? "ok" : "mal"}`;
+  for (const [titulo, e] of Object.entries(datos.camaras)) {
+    const cam = estado.camaras[titulo];
+    if (!cam) continue;
+    const etiqueta = $(".estado", cam.nodo);
+    const vivo = e && e.edad < 5;
+    const nivel = vivo && e.niveles.length ? Math.max(...e.niveles) : null;
+    cam.historial.push(nivel);
+    if (cam.historial.length > PUNTOS) cam.historial.shift();
+    if (!vivo) {
+      etiqueta.textContent = "sin datos";
+      etiqueta.className = "estado etiqueta mal";
+    } else if (e.negro) {
+      etiqueta.textContent = "imagen en negro";
+      etiqueta.className = "estado etiqueta mal";
+    } else if (e.en_evento) {
+      etiqueta.textContent = "movimiento";
+      etiqueta.className = "estado etiqueta evento";
+    } else {
+      etiqueta.textContent = "vigilando";
+      etiqueta.className = "estado etiqueta ok";
+    }
+    const max = Math.max(0, ...cam.historial.filter((n) => n !== null));
+    $(".nivel", cam.nodo).textContent = vivo
+      ? `nivel ahora ${nivel} ‰ · máximo en ${PUNTOS / 60} min: ${max} ‰ · en uso: ${e.umbral} ‰`
+      : "";
+    pintarGrafica(cam);
+  }
+}
+
+function pintarGrafica(cam) {
+  const c = cam.grafica;
+  const escala = window.devicePixelRatio || 1;
+  c.width = Math.round(c.clientWidth * escala);
+  c.height = Math.round(c.clientHeight * escala);
+  const g = c.getContext("2d");
+  g.clearRect(0, 0, c.width, c.height);
+  const umbral = umbralDe(cam);
+  const datos = cam.historial.filter((n) => n !== null);
+  const tope = Math.max(umbral * 2, 20, ...datos) * 1.1;
+  const y = (v) => c.height - (v / tope) * c.height;
+  const paso = c.width / (PUNTOS - 1);
+  const x0 = c.width - (cam.historial.length - 1) * paso;
+  g.fillStyle = "rgba(37, 99, 235, 0.25)";
+  g.strokeStyle = "#2563eb";
+  g.lineWidth = 1.5 * escala;
+  g.beginPath();
+  cam.historial.forEach((v, i) => {
+    if (v === null) return;
+    const px = x0 + i * paso;
+    g.fillRect(px - paso / 2, y(v), Math.max(paso, 1), c.height - y(v));
+  });
+  // línea del umbral
+  g.strokeStyle = "#dc2626";
+  g.setLineDash([6 * escala, 4 * escala]);
+  g.beginPath();
+  g.moveTo(0, y(umbral));
+  g.lineTo(c.width, y(umbral));
+  g.stroke();
+  g.setLineDash([]);
+  g.fillStyle = "#dc2626";
+  g.font = `${11 * escala}px system-ui`;
+  g.fillText(`umbral ${umbral} ‰`, 4 * escala, Math.max(12 * escala, y(umbral) - 4 * escala));
+}
+
+// --- eventos
+async function cargarEventos() {
+  let datos;
+  try { datos = await api("/api/eventos?horas=24"); } catch (_) { return; }
+  const cuerpo = $("#eventos tbody");
+  cuerpo.replaceChildren();
+  for (const e of datos.eventos.slice().reverse()) {
+    const fila = document.createElement("tr");
+    const celdas = [
+      new Date(e.t * 1000).toLocaleString("es-MX", { dateStyle: "short", timeStyle: "medium" }),
+      e.camara, `${e.duracion} s`, `${e.nivel_max} ‰`, `${e.umbral} ‰`, e.clip || "—",
+    ];
+    celdas.forEach((texto, i) => {
+      const td = document.createElement("td");
+      td.textContent = texto;
+      if (i === 3 && e.nivel_max >= e.umbral * 4) td.className = "alto";
+      fila.appendChild(td);
+    });
+    cuerpo.appendChild(fila);
+  }
+  if (!datos.eventos.length) {
+    const fila = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 6;
+    td.textContent = "Sin eventos en las últimas 24 h.";
+    fila.appendChild(td);
+    cuerpo.appendChild(fila);
+  }
+}
+
+// --- guardar
+async function guardar() {
+  const cambios = { umbrales: {}, mascaras: {} };
+  for (const c of ESCALARES) {
+    const v = parseInt($(`#g-${c}`).value, 10);
+    if (!Number.isFinite(v)) { mensaje(`Valor inválido en ${c}`, "error"); return; }
+    cambios[c] = v;
+  }
+  for (const cam of Object.values(estado.camaras)) {
+    const u = parseInt(cam.umbral.value, 10);
+    if (cam.umbral.value.trim() && !Number.isFinite(u)) {
+      mensaje(`Umbral inválido en ${cam.titulo}`, "error");
+      return;
+    }
+    if (Number.isFinite(u)) cambios.umbrales[cam.titulo] = u;
+    if (cam.zonas.length) cambios.mascaras[cam.titulo] = cam.zonas;
+  }
+  const boton = $("#guardar");
+  boton.disabled = true;
+  try {
+    mensaje("Guardando…");
+    const r = await api("/api/config", { method: "POST", body: JSON.stringify(cambios) });
+    estado.config = r.config;
+    mensaje("Reiniciando el servicio…");
+    await api("/api/reiniciar", { method: "POST", body: "{}" });
+    Object.values(estado.camaras).forEach((cam) => { cam.historial = []; });
+    mensaje("Guardado. El servicio se reinició con la nueva configuración.", "ok");
+  } catch (e) {
+    mensaje(`No se guardó: ${e.message}`, "error");
+  } finally {
+    boton.disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------- clips
+async function cargarClips(forzar = false) {
+  $("#resumen-clips").textContent = "Cargando…";
+  try {
+    const datos = await api(`/api/clips${forzar ? "?actualizar=1" : ""}`);
+    estado.clips = datos.clips;
+    const mb = (datos.total_bytes / 1e6).toFixed(1);
+    $("#resumen-clips").textContent =
+      `${datos.clips.length} clips, ${mb} MB en Drive · se conservan ${datos.retencion_dias} días`;
+  } catch (e) {
+    $("#resumen-clips").textContent = `Error: ${e.message}`;
+    return;
+  }
+  rellenarFiltro("#filtro-camara", [...new Set(estado.clips.map((c) => c.camara))].sort());
+  rellenarFiltro("#filtro-dia", [...new Set(estado.clips.map((c) => c.fecha))].sort().reverse());
+  pintarClips();
+}
+
+function rellenarFiltro(sel, valores) {
+  const s = $(sel);
+  const actual = s.value;
+  while (s.options.length > 1) s.remove(1);
+  for (const v of valores) s.add(new Option(v, v));
+  if (valores.includes(actual)) s.value = actual;
+}
+
+function pintarClips() {
+  const cam = $("#filtro-camara").value;
+  const dia = $("#filtro-dia").value;
+  const lista = $("#lista-clips");
+  lista.replaceChildren();
+  let diaActual = null;
+  const visibles = estado.clips.filter((c) => (!cam || c.camara === cam) && (!dia || c.fecha === dia));
+  for (const c of visibles) {
+    if (c.fecha !== diaActual) {
+      diaActual = c.fecha;
+      const li = document.createElement("li");
+      li.className = "dia";
+      li.textContent = c.fecha;
+      lista.appendChild(li);
+    }
+    const li = document.createElement("li");
+    li.className = "clip";
+    const izq = document.createElement("span");
+    izq.textContent = `${c.hora} · ${c.camara}`;
+    const der = document.createElement("span");
+    der.className = "detalle";
+    const vence = c.vence_en_h < 24 ? ` · vence en ${Math.max(0, Math.round(c.vence_en_h))} h` : "";
+    der.textContent = `${(c.bytes / 1e6).toFixed(1)} MB${vence}`;
+    li.append(izq, der);
+    li.addEventListener("click", () => reproducir(c, li));
+    lista.appendChild(li);
+  }
+  if (!visibles.length) {
+    const li = document.createElement("li");
+    li.className = "clip";
+    li.textContent = "No hay clips.";
+    lista.appendChild(li);
+  }
+}
+
+function reproducir(clip, li) {
+  document.querySelectorAll("#lista-clips li.activo").forEach((x) => x.classList.remove("activo"));
+  li.classList.add("activo");
+  const url = `/api/video?ruta=${encodeURIComponent(clip.ruta)}`;
+  const v = $("#video");
+  v.src = url;
+  v.play().catch(() => { /* el navegador puede exigir un clic */ });
+  $("#video-titulo").textContent = `${clip.camara} · ${clip.fecha} ${clip.hora}`;
+  const a = $("#video-descargar");
+  a.href = `${url}&descargar=1`;
+  a.classList.remove("oculta");
+}
