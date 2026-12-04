@@ -143,6 +143,11 @@ def aplicar_cambios(texto, cambios, camaras):
             if not isinstance(v, int) or isinstance(v, bool):
                 raise mr.ConfigError(f"{clave} debe ser un número entero")
             nuevo = reemplazar_clave(nuevo, clave, valor=v)
+    if "ENCRYPT_CLIPS" in cambios:
+        v = cambios["ENCRYPT_CLIPS"]
+        if v not in (0, 1) or isinstance(v, bool):
+            raise mr.ConfigError("ENCRYPT_CLIPS debe ser 0 o 1")
+        nuevo = reemplazar_clave(nuevo, "ENCRYPT_CLIPS", valor=v)
     if "umbrales" in cambios:
         u = cambios["umbrales"]
         if not isinstance(u, dict):
@@ -184,7 +189,7 @@ def guardar_config(ruta, cambios):
     validado = mr.validar_config(mr.parsear_config(nuevo))
     # Nada fuera de lo editable puede cambiar (credenciales, cámaras, destino...).
     antes, despues = mr.parsear_config(texto), mr.parsear_config(nuevo)
-    editables = set(ESCALARES) | {"MOTION_THRESHOLDS", "MOTION_MASKS"}
+    editables = set(ESCALARES) | {"MOTION_THRESHOLDS", "MOTION_MASKS", "ENCRYPT_CLIPS"}
     for clave in set(antes) | set(despues):
         if clave not in editables and antes.get(clave) != despues.get(clave):
             raise mr.ConfigError(f"el panel no puede modificar {clave}")
@@ -208,6 +213,8 @@ def config_publica(cfg):
         "umbrales": cfg["UMBRALES"],
         "mascaras": {c: [list(z) for z in zs] for c, zs in cfg["MASCARAS"].items()},
         "retencion_dias": cfg["RETENTION_DAYS"],
+        "cifrado": {"disponible": bool(cfg["RCLONE_CRYPT_REMOTE"]),
+                    "activo": bool(cfg["ENCRYPT_CLIPS"])},
     }
 
 
@@ -305,35 +312,50 @@ class Panel:
             if datos is not None and not forzar and time.time() - t < CACHE_CLIPS:
                 return datos
         cfg = self.cfg()
-        archivos = mr.listar_remoto(cfg["RCLONE_REMOTE"], self.rclone)
         ahora, dias = time.time(), cfg["RETENTION_DAYS"]
-        lista = []
-        for a in archivos:
-            m = mr.PATRON_CLIP.match(os.path.basename(a["ruta"]))
-            if not m:
+        lista, errores = [], []
+        for d in mr.destinos(cfg):
+            try:
+                archivos = mr.listar_remoto(d["remoto"], self.rclone)
+            except mr.ErrorRclone as e:
+                # Si falla uno, se muestran los del otro y se informa del fallo.
+                errores.append(f"{'cifrados' if d['cifrado'] else 'sin cifrar'}: {e}")
                 continue
-            f, h = m.group("fecha"), m.group("hora")
-            lista.append({
-                "ruta": a["ruta"], "camara": m.group("cam"),
-                "fecha": f"{f[:4]}-{f[4:6]}-{f[6:]}", "hora": f"{h[:2]}:{h[2:4]}:{h[4:]}",
-                "bytes": a["bytes"], "mtime": a["mtime"],
-                "vence_en_h": round((a["mtime"] + dias * 86400 - ahora) / 3600, 1)})
+            for a in archivos:
+                m = mr.PATRON_CLIP.match(os.path.basename(a["ruta"]))
+                if not m:
+                    continue
+                f, h = m.group("fecha"), m.group("hora")
+                lista.append({
+                    "ruta": a["ruta"], "destino": d["nombre"], "cifrado": d["cifrado"],
+                    "camara": m.group("cam"),
+                    "fecha": f"{f[:4]}-{f[4:6]}-{f[6:]}", "hora": f"{h[:2]}:{h[2:4]}:{h[4:]}",
+                    "bytes": a["bytes"], "mtime": a["mtime"],
+                    "vence_en_h": round((a["mtime"] + dias * 86400 - ahora) / 3600, 1)})
+        if errores and not lista and len(errores) == len(mr.destinos(cfg)):
+            raise mr.ErrorRclone("red", "; ".join(errores))
         lista.sort(key=lambda c: (c["fecha"], c["hora"]), reverse=True)
         datos = {"clips": lista, "total_bytes": sum(c["bytes"] for c in lista),
-                 "retencion_dias": dias, "actualizado": ahora}
+                 "retencion_dias": dias, "actualizado": ahora, "errores": errores}
         with self._lock:
             self._clips = (time.time(), datos)
         return datos
 
-    def tamano_clip(self, ruta):
-        """Tamaño del clip si `ruta` está en el listado de Drive; si no, None."""
+    def tamano_clip(self, ruta, destino="normal"):
+        """Tamaño del clip si está en el listado de ese destino; si no, None."""
         for intento in (False, True):
             for c in self.clips(forzar=intento)["clips"]:
-                if c["ruta"] == ruta:
+                if c["ruta"] == ruta and c["destino"] == destino:
                     return c["bytes"]
         return None
 
-    def borrar_clip(self, ruta):
+    def remoto_de(self, destino):
+        for d in mr.destinos(self.cfg()):
+            if d["nombre"] == destino:
+                return d["remoto"]
+        return None
+
+    def borrar_clip(self, ruta, destino="normal"):
         """Manda a la papelera de Drive un clip del listado.
 
         Devuelve True si lo borró y False si no está en Drive (ya se borró o la
@@ -341,9 +363,10 @@ class Panel:
         `rclone deletefile`, que no interpreta comodines. No borra carpetas: la
         retención diaria quita las vacías, así no se pisa con una subida en curso.
         """
-        if self.tamano_clip(ruta) is None:
+        base = self.remoto_de(destino)
+        if base is None or self.tamano_clip(ruta, destino) is None:
             return False
-        remoto = self.cfg()["RCLONE_REMOTE"].rstrip("/") + "/" + ruta
+        remoto = base.rstrip("/") + "/" + ruta
         r = subprocess.run([self.rclone, "deletefile", remoto, "--drive-use-trash=true",
                             "--ask-password=false"],
                            capture_output=True, text=True, timeout=TIMEOUT_BORRAR,
@@ -354,7 +377,8 @@ class Panel:
         with self._lock:                          # quitarlo del listado en caché
             t, datos = self._clips
             if datos is not None:
-                quedan = [c for c in datos["clips"] if c["ruta"] != ruta]
+                quedan = [c for c in datos["clips"]
+                          if not (c["ruta"] == ruta and c["destino"] == destino)]
                 datos = dict(datos, clips=quedan, total_bytes=sum(c["bytes"] for c in quedan))
                 self._clips = (t, datos)
         if r.returncode == 4:
@@ -486,7 +510,8 @@ class Manejador(BaseHTTPRequestHandler):
             if url.path == "/api/clips":
                 return self._json(self.panel.clips(forzar="actualizar" in q))
             if url.path == "/api/video":
-                return self._api_video(q.get("ruta", [""])[0], "descargar" in q)
+                return self._api_video(q.get("ruta", [""])[0], q.get("destino", ["normal"])[0],
+                                       "descargar" in q)
         except mr.ConfigError as e:
             return self._error(500, f"configuración: {e}")
         except mr.ErrorRclone as e:
@@ -531,8 +556,8 @@ class Manejador(BaseHTTPRequestHandler):
         self._cabeceras(200, "image/jpeg", len(datos))
         self.wfile.write(datos)
 
-    def _api_video(self, ruta, descargar):
-        tamano = self.panel.tamano_clip(ruta)
+    def _api_video(self, ruta, destino, descargar):
+        tamano = self.panel.tamano_clip(ruta, destino)
         if tamano is None:
             return self._error(404, "clip no encontrado")
         try:
@@ -547,8 +572,7 @@ class Manejador(BaseHTTPRequestHandler):
         if descargar:
             nombre = os.path.basename(ruta)
             extra["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(nombre)}"
-        cfg = self.panel.cfg()
-        remoto = cfg["RCLONE_REMOTE"].rstrip("/") + "/" + ruta
+        remoto = self.panel.remoto_de(destino).rstrip("/") + "/" + ruta
         proc = subprocess.Popen(
             [self.panel.rclone, "cat", remoto, "--offset", str(inicio),
              "--count", str(fin - inicio + 1), "--ask-password=false"],
@@ -599,10 +623,11 @@ class Manejador(BaseHTTPRequestHandler):
             return self._json({"ok": True, "config": config_publica(cfg)})
         if url.path == "/api/clips/borrar":
             ruta = datos.get("ruta") if isinstance(datos, dict) else None
-            if not isinstance(ruta, str) or not ruta:
+            destino = datos.get("destino", "normal") if isinstance(datos, dict) else None
+            if not isinstance(ruta, str) or not ruta or not isinstance(destino, str):
                 return self._error(400, "se esperaba la ruta de un clip")
             try:
-                borrado = self.panel.borrar_clip(ruta)
+                borrado = self.panel.borrar_clip(ruta, destino)
             except mr.ErrorRclone as e:
                 return self._error(502, f"rclone: {e}")
             except subprocess.TimeoutExpired:

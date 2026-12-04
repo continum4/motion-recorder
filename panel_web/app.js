@@ -12,6 +12,7 @@ const estado = {
   clipActual: null,
   borrando: new Set(),         // rutas con un borrado en curso
   firmaEventos: "",
+  erroresClips: [],
 };
 
 const $ = (sel, raiz = document) => raiz.querySelector(sel);
@@ -77,6 +78,10 @@ function icono(caminos, ancho = 18) {
   return svg;
 }
 const PAPELERA = ["M3 6h18", "M8 6V4h8v2", "M6 6l1 14h10l1-14", "M10 10v7", "M14 10v7"];
+const CANDADO = ["M6 11h12v10H6z", "M8 11V7a4 4 0 0 1 8 0v4"];
+
+// Un clip se identifica por su destino (normal o cifrado) y su ruta.
+const clave = (c) => `${c.destino}|${c.ruta}`;
 
 // ---------------------------------------------------------------- arranque
 document.addEventListener("DOMContentLoaded", () => {
@@ -100,6 +105,7 @@ document.addEventListener("DOMContentLoaded", () => {
   $("#filtro-camara").addEventListener("change", pintarClips);
   $("#filtro-dia").addEventListener("change", pintarClips);
   $("#video-borrar").addEventListener("click", () => estado.clipActual && borrarClip(estado.clipActual));
+  $("#cifrar").addEventListener("change", cambiarCifrado);
   iniciar();
 });
 
@@ -129,6 +135,7 @@ async function iniciar() {
     return;
   }
   for (const c of ESCALARES) $(`#g-${c}`).value = estado.config[c];
+  pintarCifrado();
   for (const titulo of estado.config.camaras) crearCamara(titulo);
   if (estado.clips.length) pintarClips();   // colores por cámara, ya con la configuración
   setInterval(actualizarEstado, 1000);
@@ -479,8 +486,12 @@ function nombreDia(fecha) {
 
 function pintarResumenClips() {
   const total = estado.clips.reduce((a, c) => a + c.bytes, 0);
+  const cifrados = estado.clips.filter((c) => c.cifrado).length;
   const dias = estado.retencion ? ` · se conservan ${estado.retencion} días` : "";
-  $("#resumen-clips").textContent = `${cuenta(estado.clips.length, "clip", "clips")} · ${megas(total)} en Drive${dias}`;
+  const desglose = cifrados ? ` (${cifrados} cifrados)` : "";
+  const aviso = estado.erroresClips.length ? ` · no se pudo leer: ${estado.erroresClips.join("; ")}` : "";
+  $("#resumen-clips").textContent =
+    `${cuenta(estado.clips.length, "clip", "clips")}${desglose} · ${megas(total)} en Drive${dias}${aviso}`;
 }
 
 function actualizarFiltros() {
@@ -494,6 +505,7 @@ async function cargarClips(forzar = false) {
     const datos = await api(`/api/clips${forzar ? "?actualizar=1" : ""}`);
     estado.clips = datos.clips;
     estado.retencion = datos.retencion_dias;
+    estado.erroresClips = datos.errores || [];
   } catch (e) {
     $("#resumen-clips").textContent = `Error: ${e.message}`;
     return;
@@ -539,9 +551,9 @@ function pintarClips() {
 
 function filaClip(c) {
   const li = el("li", `clip ${claseCamara(c.camara)}`);
-  li.dataset.ruta = c.ruta;
-  if (estado.clipActual && estado.clipActual.ruta === c.ruta) li.classList.add("activo");
-  if (estado.borrando.has(c.ruta)) li.classList.add("borrando");
+  li.dataset.clave = clave(c);
+  if (estado.clipActual && clave(estado.clipActual) === clave(c)) li.classList.add("activo");
+  if (estado.borrando.has(clave(c))) li.classList.add("borrando");
 
   const abrir = el("button", "clip-abrir");
   abrir.setAttribute("aria-label", `Reproducir ${c.camara} ${c.fecha} ${c.hora}`);
@@ -553,11 +565,18 @@ function filaClip(c) {
   );
   abrir.addEventListener("click", () => reproducir(c));
   const meta = el("span", "clip-meta", `${megas(c.bytes)}${vence}`);
+  if (c.cifrado) {
+    const candado = el("span", "candado");
+    candado.title = "Cifrado en Drive";
+    candado.appendChild(icono(CANDADO, 13));
+    meta.prepend(candado);
+    abrir.setAttribute("aria-label", `Reproducir ${c.camara} ${c.fecha} ${c.hora} (cifrado)`);
+  }
 
   const borrar = el("button", "borrar");
   borrar.title = "Eliminar (a la papelera de Drive)";
   borrar.setAttribute("aria-label", `Eliminar el clip ${c.camara} ${c.fecha} ${c.hora}`);
-  borrar.disabled = estado.borrando.has(c.ruta);
+  borrar.disabled = estado.borrando.has(clave(c));
   borrar.appendChild(icono(PAPELERA, 17));
   borrar.addEventListener("click", () => borrarClip(c));
   li.append(abrir, meta, borrar);
@@ -583,42 +602,45 @@ function cerrarReproductor() {
   $("#video-borrar").classList.add("oculta");
 }
 
-function quitarDeLaLista(ruta) {
+function quitarDeLaLista(id) {
   // Para devolver el foco a una fila cercana tras borrar.
   const filas = [...document.querySelectorAll("#lista-clips li.clip")];
-  const i = filas.findIndex((f) => f.dataset.ruta === ruta);
+  const i = filas.findIndex((f) => f.dataset.clave === id);
   const vecina = filas[i + 1] || filas[i - 1];
-  const rutaVecina = vecina ? vecina.dataset.ruta : null;
+  const rutaVecina = vecina ? vecina.dataset.clave : null;
 
-  estado.clips = estado.clips.filter((c) => c.ruta !== ruta);
-  if (estado.clipActual && estado.clipActual.ruta === ruta) cerrarReproductor();
+  estado.clips = estado.clips.filter((c) => clave(c) !== id);
+  if (estado.clipActual && clave(estado.clipActual) === id) cerrarReproductor();
   pintarResumenClips();
   actualizarFiltros();
   pintarClips();
   const destino = rutaVecina && [...document.querySelectorAll("#lista-clips li.clip")]
-    .find((f) => f.dataset.ruta === rutaVecina);
+    .find((f) => f.dataset.clave === rutaVecina);
   if (destino) $(".borrar", destino).focus();
 }
 
 async function borrarClip(clip) {
-  if (estado.borrando.has(clip.ruta)) return;
+  const id = clave(clip);
+  if (estado.borrando.has(id)) return;
   if (!confirm(`¿Enviar a la papelera de Drive el clip ${clip.camara} ${clip.fecha} ${clip.hora}?\n\n` +
                "Se puede recuperar desde la papelera de Drive durante 30 días.")) return;
-  estado.borrando.add(clip.ruta);
-  const esActual = () => estado.clipActual && estado.clipActual.ruta === clip.ruta;
+  estado.borrando.add(id);
+  const esActual = () => estado.clipActual && clave(estado.clipActual) === id;
   if (esActual()) $("#video-borrar").disabled = true;
   pintarClips();
   mensajeClips("Eliminando…");
   try {
-    await api("/api/clips/borrar", { method: "POST", body: JSON.stringify({ ruta: clip.ruta }) });
-    estado.borrando.delete(clip.ruta);
+    await api("/api/clips/borrar", {
+      method: "POST", body: JSON.stringify({ ruta: clip.ruta, destino: clip.destino }),
+    });
+    estado.borrando.delete(id);
     mensajeClips("Clip enviado a la papelera.", "ok");
-    quitarDeLaLista(clip.ruta);
+    quitarDeLaLista(id);
   } catch (e) {
-    estado.borrando.delete(clip.ruta);
+    estado.borrando.delete(id);
     if (e.status === 404) {
       mensajeClips("Ese clip ya no estaba en Drive.", "ok");
-      quitarDeLaLista(clip.ruta);
+      quitarDeLaLista(id);
     } else {
       mensajeClips(`No se eliminó: ${e.message}`, "error");
       pintarClips();
@@ -628,13 +650,53 @@ async function borrarClip(clip) {
   }
 }
 
+// --- cifrado de los clips nuevos (se puede activar y desactivar cuando se quiera)
+function pintarCifrado() {
+  const c = (estado.config && estado.config.cifrado) || { disponible: false, activo: false };
+  const caja = $("#cifrar");
+  caja.checked = c.activo;
+  caja.disabled = !c.disponible;
+  $("#cifrado-detalle").textContent = !c.disponible
+    ? "No configurado: falta RCLONE_CRYPT_REMOTE en recorder.conf (ver README)."
+    : c.activo
+      ? "Activo: los clips nuevos se suben cifrados. En la web de Drive no se pueden ver."
+      : "Inactivo: los clips nuevos se suben sin cifrar. Los ya cifrados se siguen viendo aquí.";
+}
+
+async function cambiarCifrado() {
+  const caja = $("#cifrar");
+  const activar = caja.checked;
+  const texto = activar
+    ? "¿Cifrar los clips nuevos?\n\nLos clips ya subidos no cambian. Para verlos cifrados hará falta este panel o rclone. Se reiniciará el servicio."
+    : "¿Dejar de cifrar los clips nuevos?\n\nLos clips ya cifrados se siguen viendo aquí hasta que caduquen. Se reiniciará el servicio.";
+  if (!confirm(texto)) { caja.checked = !activar; return; }
+  const m = $("#mensaje-cifrado");
+  caja.disabled = true;
+  m.className = "mensaje";
+  m.textContent = "Guardando…";
+  try {
+    const r = await api("/api/config", { method: "POST", body: JSON.stringify({ ENCRYPT_CLIPS: activar ? 1 : 0 }) });
+    estado.config = r.config;
+    m.textContent = "Reiniciando el servicio…";
+    await api("/api/reiniciar", { method: "POST", body: "{}" });
+    m.className = "mensaje ok";
+    m.textContent = activar ? "Cifrado activado." : "Cifrado desactivado.";
+  } catch (e) {
+    caja.checked = !activar;
+    m.className = "mensaje error";
+    m.textContent = `No se cambió: ${e.message}`;
+  } finally {
+    pintarCifrado();
+  }
+}
+
 function reproducir(clip) {
   estado.clipActual = clip;
   mensajeClips("");
   document.querySelectorAll("#lista-clips li.activo").forEach((x) => x.classList.remove("activo"));
-  const fila = [...document.querySelectorAll("#lista-clips li.clip")].find((f) => f.dataset.ruta === clip.ruta);
+  const fila = [...document.querySelectorAll("#lista-clips li.clip")].find((f) => f.dataset.clave === clave(clip));
   if (fila) fila.classList.add("activo");
-  const url = `/api/video?ruta=${encodeURIComponent(clip.ruta)}`;
+  const url = `/api/video?ruta=${encodeURIComponent(clip.ruta)}&destino=${encodeURIComponent(clip.destino)}`;
   const v = $("#video");
   v.controls = true;
   v.src = url;
@@ -644,11 +706,12 @@ function reproducir(clip) {
   const vence = clip.vence_en_h < 24
     ? `se borra en ${Math.max(0, Math.round(clip.vence_en_h))} h`
     : `se borra en ${Math.round(clip.vence_en_h / 24)} días`;
-  $("#video-detalle").textContent = `${nombreDia(clip.fecha)} · ${megas(clip.bytes)} · ${vence}`;
+  $("#video-detalle").textContent =
+    `${nombreDia(clip.fecha)} · ${megas(clip.bytes)} · ${vence}${clip.cifrado ? " · cifrado en Drive" : ""}`;
   const a = $("#video-descargar");
   a.href = `${url}&descargar=1`;
   a.classList.remove("oculta");
   const b = $("#video-borrar");
   b.classList.remove("oculta");
-  b.disabled = estado.borrando.has(clip.ruta);
+  b.disabled = estado.borrando.has(clave(clip));
 }

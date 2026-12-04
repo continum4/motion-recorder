@@ -51,6 +51,8 @@ ESQUEMA = {
     "BUFFER_SECONDS": (int, 180),
     "CLIPS_DIR": (str, "~/.local/share/motion-recorder/clips"),
     "RCLONE_REMOTE": (str, "gdrive:MotionRecorder"),
+    "RCLONE_CRYPT_REMOTE": (str, ""),
+    "ENCRYPT_CLIPS": (int, 0),
     "RETENTION_DAYS": (int, 7),
     "LOCAL_QUEUE_MAX_MB": (int, 2048),
     "NOTIFY_UPLOAD": (int, 0),
@@ -58,6 +60,10 @@ ESQUEMA = {
     "BLACK_ALERT_MINUTES": (int, 10),
     "PANEL_PORT": (int, 8790),
 }
+
+
+# Claves de texto que pueden quedar vacías (función opcional desactivada).
+PUEDEN_ESTAR_VACIAS = {"RCLONE_CRYPT_REMOTE"}
 
 
 class ConfigError(Exception):
@@ -203,7 +209,7 @@ def validar_config(crudo):
                 raise ConfigError(f"{clave} debe ser un número entero") from None
             if valor < 0:
                 raise ConfigError(f"{clave} no puede ser negativo")
-        elif not valor:
+        elif not valor and clave not in PUEDEN_ESTAR_VACIAS:
             raise ConfigError(f"{clave} no puede estar vacía")
         cfg[clave] = valor
 
@@ -231,10 +237,49 @@ def validar_config(crudo):
         raise ConfigError(
             f"BUFFER_SECONDS debe ser al menos MAX_CLIP_SECONDS + 3 segmentos ({minimo})")
     validar_remoto(cfg["RCLONE_REMOTE"])
+    if cfg["ENCRYPT_CLIPS"] not in (0, 1):
+        raise ConfigError("ENCRYPT_CLIPS debe ser 0 o 1")
+    cifrado = cfg["RCLONE_CRYPT_REMOTE"]
+    if cifrado:
+        validar_remoto(cifrado)
+        if cifrado.rstrip("/") == cfg["RCLONE_REMOTE"].rstrip("/"):
+            raise ConfigError("RCLONE_CRYPT_REMOTE debe ser distinto de RCLONE_REMOTE")
+    elif cfg["ENCRYPT_CLIPS"]:
+        raise ConfigError("ENCRYPT_CLIPS=1 necesita RCLONE_CRYPT_REMOTE "
+                          '(por ejemplo "motioncrypt:TapoCameras")')
+    cfg["DESTINOS"] = [{"nombre": "normal", "remoto": cfg["RCLONE_REMOTE"], "cifrado": False}]
+    if cifrado:
+        cfg["DESTINOS"].append({"nombre": "cifrado", "remoto": cifrado, "cifrado": True})
+    cfg["DESTINO_SUBIDA"] = cifrado if cfg["ENCRYPT_CLIPS"] else cfg["RCLONE_REMOTE"]
     cfg["CAMERAS"] = _parsear_camaras(cfg["CAMERAS"])
     cfg["UMBRALES"] = _parsear_umbrales(cfg["MOTION_THRESHOLDS"], cfg["CAMERAS"])
     cfg["MASCARAS"] = _parsear_mascaras(cfg["MOTION_MASKS"], cfg["CAMERAS"])
     return cfg
+
+
+def destinos(cfg):
+    """Destinos de Drive con clips: el normal y, si está configurado, el cifrado.
+
+    Los dos se listan, se muestran y se limpian siempre, aunque los clips nuevos
+    solo vayan a uno: así se puede activar o desactivar el cifrado sin perder
+    acceso a lo ya subido.
+    """
+    return cfg.get("DESTINOS") or [
+        {"nombre": "normal", "remoto": cfg["RCLONE_REMOTE"], "cifrado": False}]
+
+
+def tipo_remoto(remoto, rclone="rclone"):
+    """Tipo de backend del remoto ("drive", "crypt"...) o None si no existe."""
+    if remoto.startswith("/"):
+        return "local"
+    nombre = remoto.partition(":")[0]
+    r = subprocess.run([rclone, "listremotes", "--long", "--ask-password=false"],
+                       capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    for linea in r.stdout.splitlines():
+        partes = linea.split()
+        if len(partes) >= 2 and partes[0] == nombre + ":":
+            return partes[1]
+    return None
 
 
 def validar_remoto(remoto):
@@ -1315,6 +1360,11 @@ def listar_cola(carpeta, ahora=None, espera=ESPERA_ARCHIVO_NUEVO):
     return [r for _, r in sorted(clips)]
 
 
+def glob_literal(nombre):
+    """Escapa un nombre para usarlo como filtro de rclone sin comodines."""
+    return re.sub(r"([\\*?\[\]{}])", r"\\\1", nombre)
+
+
 def espera_subida(fallos):
     return min(ESPERA_SUBIDA_MIN * 2 ** max(fallos - 1, 0), ESPERA_SUBIDA_MAX)
 
@@ -1348,7 +1398,9 @@ class SubidorDrive(threading.Thread):
     def __init__(self, cfg, parar, rclone="rclone", espera=espera_subida,
                  pausa_grave=ESPERA_SUBIDA_GRAVE, sondeo=5):
         super().__init__(name="subidor", daemon=True)
-        self.remoto = cfg["RCLONE_REMOTE"]
+        self.remoto = cfg.get("DESTINO_SUBIDA") or cfg["RCLONE_REMOTE"]
+        self.cifrado = bool(cfg.get("ENCRYPT_CLIPS"))
+        self._tipo_ok = None    # el remoto cifrado se comprueba una vez
         self.carpeta = os.path.expanduser(cfg["CLIPS_DIR"])
         self.parar, self.rclone = parar, rclone
         self._espera, self._pausa_grave, self._sondeo = espera, pausa_grave, sondeo
@@ -1377,11 +1429,48 @@ class SubidorDrive(threading.Thread):
             self.aviso_tope = False
         return borrados
 
+    def comprobar_cifrado(self):
+        """Con el cifrado activo, el remoto tiene que ser de tipo crypt: si no, los
+        clips subirían en claro aunque el panel diga lo contrario."""
+        if not self.cifrado:
+            return True, None
+        if self._tipo_ok is None:
+            try:
+                tipo = tipo_remoto(self.remoto, self.rclone)
+            except (OSError, subprocess.SubprocessError) as e:
+                return False, f"no se pudo comprobar el remoto cifrado: {e}"
+            self._tipo_ok = (tipo == "crypt", tipo)
+        ok, tipo = self._tipo_ok
+        if not ok:
+            return False, (f"RCLONE_CRYPT_REMOTE no es un remoto de tipo crypt "
+                           f"(es {tipo or 'inexistente'}); no se sube nada en claro")
+        return True, None
+
+    def verificar_cifrado(self, ruta, destino):
+        """rclone no puede comparar hashes a través de crypt: `cryptcheck` cifra
+        el archivo local con el nonce del remoto y compara el resultado."""
+        try:
+            r = subprocess.run(
+                [self.rclone, "cryptcheck", os.path.dirname(ruta), destino,
+                 "--include", glob_literal(os.path.basename(ruta)), "--one-way",
+                 "--ask-password=false", "--log-level", "ERROR"],
+                capture_output=True, text=True, timeout=TIMEOUT_SUBIDA,
+                stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as e:
+            return False, "red", f"no se pudo verificar el cifrado: {e}"
+        if r.returncode == 0:
+            return True, None, destino
+        ultima = (r.stderr.strip().splitlines() or ["sin detalle"])[-1][:200]
+        return False, clasificar_error_rclone(r.stderr), f"verificación del cifrado: {ultima}"
+
     def subir(self, ruta):
         """Sube un clip. Devuelve (ok, tipo_de_fallo, detalle)."""
         destino = destino_remoto(self.remoto, os.path.basename(ruta))
         if destino is None:
             return False, "config", "nombre de clip no reconocido"
+        ok, motivo = self.comprobar_cifrado()
+        if not ok:
+            return False, "config", motivo
         cmd = [self.rclone, "copy", ruta, destino, "--ask-password=false",
                "--stats", "0", "--log-level", "ERROR", "--retries", "1",
                "--low-level-retries", "5", "--contimeout", "20s", "--timeout", "60s"]
@@ -1406,7 +1495,7 @@ class SubidorDrive(threading.Thread):
         error = proc.stderr.read()
         proc.stderr.close()
         if proc.returncode == 0:
-            return True, None, destino
+            return self.verificar_cifrado(ruta, destino) if self.cifrado else (True, None, destino)
         ultima = (error.strip().splitlines() or ["sin detalle"])[-1][:200]
         return False, clasificar_error_rclone(error), ultima
 
@@ -1418,7 +1507,8 @@ class SubidorDrive(threading.Thread):
             ok, tipo, detalle = self.subir(ruta)
             if ok:
                 os.remove(ruta)    # solo tras una subida verificada por rclone
-                self.log(f"subido {os.path.basename(ruta)} -> {detalle}")
+                self.log(f"subido {os.path.basename(ruta)} -> {detalle}"
+                         f"{' (cifrado)' if self.cifrado else ''}")
                 if self.notificar_subida:
                     avisar(f"clip subido a Drive: {os.path.basename(ruta)}")
                 if self.avisado:
@@ -1571,7 +1661,7 @@ class RetencionDiaria(threading.Thread):
                  primera=PRIMERA_RETENCION, intervalo=INTERVALO_RETENCION,
                  reintento=REINTENTO_RETENCION, aplicar=aplicar_retencion):
         super().__init__(name="retencion", daemon=True)
-        self.remoto, self.dias = cfg["RCLONE_REMOTE"], cfg["RETENTION_DAYS"]
+        self.destinos, self.dias = destinos(cfg), cfg["RETENTION_DAYS"]
         self.parar, self.rclone = parar, rclone
         self.estado = estado or ruta_estado()
         self.primera, self.intervalo, self.reintento = primera, intervalo, reintento
@@ -1587,19 +1677,24 @@ class RetencionDiaria(threading.Thread):
 
     def pasada(self):
         """Una pasada de retención. Devuelve la espera hasta la siguiente."""
-        try:
-            res = self._aplicar(self.remoto, self.dias, rclone=self.rclone)
-        except (ErrorRclone, OSError, subprocess.SubprocessError, ValueError) as e:
-            print(f"[retención] fallo: {e}", file=sys.stderr, flush=True)
+        fallo = None
+        for d in self.destinos:        # se sigue con los demás aunque uno falle
+            try:
+                res = self._aplicar(d["remoto"], self.dias, rclone=self.rclone)
+            except (ErrorRclone, OSError, subprocess.SubprocessError, ValueError) as e:
+                print(f"[retención] fallo en {d['remoto']}: {e}", file=sys.stderr, flush=True)
+                fallo = fallo or e
+                continue
+            print(f"[retención] {d['remoto']}: {res['total']} clips; borrados "
+                  f"{res['viejos'] if res['borrado'] else 0} con más de {self.dias} días "
+                  f"({res['bytes'] / 1e6:.1f} MB)", file=sys.stderr, flush=True)
+        if fallo is not None:
             if not self.avisado:
-                avisar(f"no se pudo aplicar la retención en Drive: {e}")
+                avisar(f"no se pudo aplicar la retención en Drive: {fallo}")
                 self.avisado = True
             return self.reintento
         self.avisado = False
         guardar_ultima_retencion(self.estado, time.time())
-        print(f"[retención] {res['total']} clips en Drive; borrados "
-              f"{res['viejos'] if res['borrado'] else 0} con más de {self.dias} días "
-              f"({res['bytes'] / 1e6:.1f} MB)", file=sys.stderr, flush=True)
         return self.intervalo
 
     def run(self):
@@ -1617,22 +1712,28 @@ def tamano_humano(n):
 
 def comando_status(cfg, rclone="rclone"):
     """Muestra el espacio usado en Drive, los clips vencidos y la cola local."""
-    remoto, dias = cfg["RCLONE_REMOTE"], cfg["RETENTION_DAYS"]
-    print(f"Drive: {remoto}")
-    try:
-        archivos = listar_remoto(remoto, rclone)
-    except ErrorRclone as e:
-        print(f"  [FALLA] no se pudo listar: {e}")
-        return 1
-    ahora = time.time()
-    vencidos = [a for a in archivos if a["mtime"] < ahora - dias * 86400]
-    print(f"  clips         : {len(archivos)} ({tamano_humano(sum(a['bytes'] for a in archivos))})")
-    if archivos:
-        masviejo = min(a["mtime"] for a in archivos)
-        print(f"  el más antiguo: hace {(ahora - masviejo) / 86400:.1f} días")
-    print(f"  retención     : {dias} días; vencidos {len(vencidos)} "
-          f"({tamano_humano(sum(a['bytes'] for a in vencidos))}) se borrarán en la "
-          "próxima pasada")
+    dias, codigo = cfg["RETENTION_DAYS"], 0
+    print("Clips nuevos: " + ("cifrados" if cfg.get("ENCRYPT_CLIPS") else "sin cifrar")
+          + f" -> {cfg.get('DESTINO_SUBIDA') or cfg['RCLONE_REMOTE']}")
+    for d in destinos(cfg):
+        remoto = d["remoto"]
+        print(f"Drive{' (cifrado)' if d['cifrado'] else ''}: {remoto}")
+        try:
+            archivos = listar_remoto(remoto, rclone)
+        except ErrorRclone as e:
+            print(f"  [FALLA] no se pudo listar: {e}")
+            codigo = 1
+            continue
+        ahora = time.time()
+        vencidos = [a for a in archivos if a["mtime"] < ahora - dias * 86400]
+        print(f"  clips         : {len(archivos)} ({tamano_humano(sum(a['bytes'] for a in archivos))})")
+        if archivos:
+            masviejo = min(a["mtime"] for a in archivos)
+            print(f"  el más antiguo: hace {(ahora - masviejo) / 86400:.1f} días")
+        print(f"  retención     : {dias} días; vencidos {len(vencidos)} "
+              f"({tamano_humano(sum(a['bytes'] for a in vencidos))}) se borrarán en la "
+              "próxima pasada")
+    remoto = cfg["RCLONE_REMOTE"]
     r = _rclone(["about", remoto, "--json"], rclone, timeout=60)
     if r.returncode == 0:
         try:
@@ -1650,25 +1751,28 @@ def comando_status(cfg, rclone="rclone"):
     print(f"Cola local: {carpeta}")
     print(f"  pendientes    : {len(cola)} ({tamano_humano(peso)} de "
           f"{cfg['LOCAL_QUEUE_MAX_MB']} MB de tope)")
-    return 0
+    return codigo
 
 
 def comando_retencion(cfg, simular, rclone="rclone"):
-    remoto, dias = cfg["RCLONE_REMOTE"], cfg["RETENTION_DAYS"]
-    try:
-        res = aplicar_retencion(remoto, dias, simular=simular, rclone=rclone)
-    except ErrorRclone as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 1
-    print(f"{remoto}: {res['total']} clips; {res['viejos']} con más de {dias} días "
-          f"({tamano_humano(res['bytes'])})")
-    for ruta in res["rutas"]:
-        print(("  se borraría: " if simular else "  borrado: ") + ruta)
+    dias, codigo = cfg["RETENTION_DAYS"], 0
+    for d in destinos(cfg):
+        remoto = d["remoto"]
+        try:
+            res = aplicar_retencion(remoto, dias, simular=simular, rclone=rclone)
+        except ErrorRclone as e:
+            print(f"error en {remoto}: {e}", file=sys.stderr)
+            codigo = 1
+            continue
+        print(f"{remoto}: {res['total']} clips; {res['viejos']} con más de {dias} días "
+              f"({tamano_humano(res['bytes'])})")
+        for ruta in res["rutas"]:
+            print(("  se borraría: " if simular else "  borrado: ") + ruta)
     if simular:
         print("Simulación: no se borró nada.")
-    else:
+    elif codigo == 0:
         guardar_ultima_retencion(ruta_estado(), time.time())
-    return 0
+    return codigo
 
 
 def ejecutar_servicio(cfg, camaras, buffer=True, detector=True, depurar=False):
@@ -1762,10 +1866,16 @@ def comando_check(cfg, camaras):
         fallos += 0 if ok else 1
 
     print("Drive:")
-    ok, detalle = comprobar_drive(cfg["RCLONE_REMOTE"])
-    print(f"  destino   : {cfg['RCLONE_REMOTE']}")
-    print(f"  acceso    : [{'ok' if ok else 'FALLA'}] {detalle}")
-    fallos += 0 if ok else 1
+    print("  clips nuevos: " + ("cifrados" if cfg.get("ENCRYPT_CLIPS") else "sin cifrar"))
+    for d in destinos(cfg):
+        ok, detalle = comprobar_drive(d["remoto"])
+        if ok and d["cifrado"]:
+            tipo = tipo_remoto(d["remoto"])
+            if tipo != "crypt":
+                ok, detalle = False, f"no es un remoto de tipo crypt (es {tipo or 'inexistente'})"
+        print(f"  destino   : {d['remoto']}{' (cifrado)' if d['cifrado'] else ''}")
+        print(f"  acceso    : [{'ok' if ok else 'FALLA'}] {detalle}")
+        fallos += 0 if ok else 1
 
     if fallos:
         print(f"\nLa comprobación encontró {fallos} problema(s).")

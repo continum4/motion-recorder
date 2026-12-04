@@ -43,6 +43,12 @@ CLIPS_DIR="~/.local/share/motion-recorder/clips"
 
 # Destino en Google Drive (remoto de rclone:carpeta)
 RCLONE_REMOTE="gdrive:MotionRecorder"
+# Cifrado opcional (ver README, "Cifrar los clips"). RCLONE_CRYPT_REMOTE es un
+# remoto rclone de tipo crypt con una carpeta; ENCRYPT_CLIPS=1 sube cifrados los
+# clips nuevos y 0 los sube sin cifrar. Se puede cambiar cuando se quiera (también
+# desde el panel): los clips de los dos destinos se siguen viendo y limpiando.
+RCLONE_CRYPT_REMOTE=""
+ENCRYPT_CLIPS=0
 
 # Días que se conservan los clips en Drive
 RETENTION_DAYS=7

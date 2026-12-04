@@ -183,7 +183,17 @@ Piezas:
    - Al recibir SIGTERM, cada armador espera a que el buffer cierre su último
      segmento y guarda las ventanas pendientes y la del evento en curso, cortadas
      en ese instante. El servicio da 25 s en total para terminar (la unidad, 30).
-4. **Cifrar los clips** con `rclone crypt` (el usuario lo dejó para el final).
+4. **Hecho (pendiente de activar en la PC del usuario): cifrado con `rclone crypt`,
+   activable y desactivable.**
+   - `RCLONE_CRYPT_REMOTE` (remoto crypt con carpeta) y `ENCRYPT_CLIPS` (0/1). El
+     panel lo cambia con un interruptor y reinicia el servicio.
+   - Hay dos destinos: los clips nuevos van al activo, pero el panel, `--status` y
+     la retención usan siempre los dos, así que cambiar el interruptor no deja
+     clips huérfanos.
+   - Verificación con `rclone cryptcheck` antes de borrar el local. Si el remoto
+     cifrado no es de tipo crypt, no se sube nada.
+   - Probado con un remoto crypt sobre carpetas locales (`tests/test_cifrado.py`):
+     contenido y nombres ilegibles, reproducción con rangos, borrado y retención.
 5. **Migración a la mini PC:** pendiente hasta tenerla. Incluye el acceso al panel
    desde fuera con un túnel con autenticación.
 
@@ -199,29 +209,8 @@ hoja de ruta, punto 2. Elegida la opción del panel propio en Python que usa
 `rclone lsjson` y `rclone cat`, sin OAuth nuevo. Referencia de calibración: en
 Sala, una persona pasando da de 36 a 131 ‰ y el reposo de 0 a 2 ‰.
 
-### Cifrar los clips antes de subirlos a Drive
-Objetivo: que Google (o quien acceda a tu cuenta de Drive) no pueda ver los videos.
-- **Opción recomendada: `rclone crypt`.** Un remoto `crypt` que envuelve a
-  `motion:` y cifra el contenido (y, si se quiere, los nombres de archivos y
-  carpetas) antes de subir. El programa solo necesitaría apuntar `RCLONE_REMOTE`
-  al remoto cifrado; no hay que cambiar el flujo de subida ni de retención.
-- **Qué cambia:**
-  - En la web o la app de Drive los clips se ven como archivos ilegibles; para
-    verlos hay que pasar por `rclone` (por ejemplo `rclone serve http` sobre el
-    remoto cifrado, que sí muestra los videos descifrados, o el panel).
-  - `crypt` no ofrece hash del contenido en claro, así que la verificación de la
-    subida se reduce a tamaño y fecha. Habría que ajustar lo que dicen la
-    documentación y `--check`.
-  - La contraseña y la sal de `crypt` quedan en `rclone.conf` (ofuscadas, no
-    cifradas). Protegen contra Google o una cuenta de Drive comprometida, no contra
-    alguien con acceso a tu PC.
-  - **Si se pierden la contraseña y la sal, los videos no se pueden recuperar.**
-    Guardarlas en un gestor de contraseñas.
-- A comprobar antes de adoptarlo: que `rclone about`, `lsjson --include "*.mp4"` y
-  `delete --min-age` se comporten igual a través de `crypt` (la retención depende de
-  ello) y que el nombre de archivo cifrado no rompa la validación de `RCLONE_REMOTE`.
-- Alternativa descartada: cifrar con `age` o `gpg` desde el programa. Añade una
-  dependencia y más código sin ventaja sobre `crypt`.
+### Cifrado (hecho)
+Ver la hoja de ruta, punto 4, y la sección "Cifrar los clips" del README.
 
 ### Otras mejoras anotadas
 - ~~Credenciales por cámara~~: descartado, todas las cámaras usan la misma cuenta.

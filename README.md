@@ -78,6 +78,8 @@ parser propio lee sin ejecutar nada; no se usa `source`.
 | `BUFFER_SECONDS` | 180 | Cuánto se conserva en RAM (mínimo `MAX_CLIP_SECONDS` + 3 segmentos) |
 | `CLIPS_DIR` | `~/.local/share/motion-recorder/clips` | Cola local de clips |
 | `RCLONE_REMOTE` | `gdrive:MotionRecorder` | Remoto y carpeta de destino; nunca la raíz |
+| `RCLONE_CRYPT_REMOTE` | vacío | Remoto `crypt` con carpeta para los clips cifrados |
+| `ENCRYPT_CLIPS` | 0 | 1 = subir cifrados los clips nuevos (se cambia también desde el panel) |
 | `RETENTION_DAYS` | 7 | Días que se conservan los clips en Drive |
 | `LOCAL_QUEUE_MAX_MB` | 2048 | Tope de la cola local; al superarlo se borran los más viejos |
 | `NOTIFY_UPLOAD` | 0 | 1 = avisar de cada clip subido |
@@ -203,6 +205,34 @@ propio.
 Con `drive.file` el remoto solo ve lo que él mismo creó. Si ya tienes archivos
 creados por otro client ID, ese remoto no los verá.
 
+## Cifrar los clips
+
+Opcional. Con el cifrado activo, Google (o quien entre en tu cuenta de Drive) solo
+ve archivos ilegibles: se cifran el contenido y los nombres. Se puede activar y
+desactivar cuando se quiera, desde el panel (pestaña Clips) o con `ENCRYPT_CLIPS`.
+Los clips ya subidos no cambian: el panel muestra los de los dos destinos (los
+cifrados con un candado) y la retención limpia los dos.
+
+1. Crea el remoto cifrado con `rclone config`: `n` (nuevo), nombre `motioncrypt`,
+   tipo `crypt`, `remote` = `motion:TapoCameras-cifrado` (una carpeta nueva del
+   mismo remoto de Drive), `filename_encryption` = `standard`,
+   `directory_name_encryption` = `true`, y deja que rclone **genere** la
+   contraseña y la sal (opción `g`). **Guarda las dos en un gestor de
+   contraseñas**: sin ellas los clips cifrados no se pueden recuperar.
+2. En `recorder.conf`: `RCLONE_CRYPT_REMOTE="motioncrypt:TapoCameras"`.
+3. `./motion_recorder.py --check` debe dar `[ok]` en los dos destinos.
+4. Activa el interruptor "Cifrar los clips nuevos" en el panel (o
+   `ENCRYPT_CLIPS=1` y reinicia el servicio).
+
+Detalles:
+- Antes de borrar el clip local, `rclone cryptcheck` compara el archivo subido con
+  el local (crypt no permite comparar hashes de otra forma).
+- Si `RCLONE_CRYPT_REMOTE` no es de tipo `crypt`, el servicio no sube nada y avisa:
+  nunca sube en claro algo que debía ir cifrado.
+- La contraseña de crypt queda en `rclone.conf` ofuscada, no cifrada: protege de
+  Drive, no de alguien con acceso a esta PC.
+- El cifrado añade unos 30 KB por clip y no cambia el uso de CPU de forma apreciable.
+
 ## Varias cámaras
 
 Añade una línea por cámara a `CAMERAS` y reinicia el servicio:
@@ -254,7 +284,8 @@ CAMERAS=(
   go2rtc porque su servidor RTSP y su API no piden contraseña a las conexiones
   locales, y la API devuelve las URL de las cámaras con la contraseña.
 - Con el scope `drive.file` y una carpeta de destino obligatoria, la retención no
-  puede borrar nada fuera de `RCLONE_REMOTE`, y solo toca archivos `.mp4`.
+  puede borrar nada fuera de `RCLONE_REMOTE` (y `RCLONE_CRYPT_REMOTE`, si está), y
+  solo toca archivos `.mp4`.
 - El borrado de la retención es definitivo (sin papelera de Drive).
 
 ## Pruebas

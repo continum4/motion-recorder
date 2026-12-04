@@ -22,7 +22,8 @@ Techo (TC80 solar) queda fuera: no tiene RTSP y verla de forma continua agotarí
 su batería. Falta calibrar con un día real y de noche (revisar el resumen de
 eventos del panel o `journalctl --user -u motion-recorder | grep movimiento`) y la
 prueba con persiana o sombra. **Después, seguir la hoja de ruta de `PLAN.md`**
-(siguiente: cifrado con `rclone crypt`; luego, la mini PC).
+(cifrado con `rclone crypt` ya implementado y activable desde el panel; queda la
+mini PC).
 
 Archivos y rutas:
 - Config: `~/.config/motion-recorder/recorder.conf` (600) y `panel.token` (600).
@@ -67,6 +68,9 @@ URL RTSP (`sed -E 's#(rtsp://[^:/@ ]+:)[^@ ]+@#\1***@#g'`).
 - Panel: solo `127.0.0.1`; nunca devolver credenciales; el borrado de clips es
   **uno por uno** (decisión del usuario) y va a la papelera de Drive. No probar el
   panel en un puerto sin comprobar antes que lo escucha nuestro proceso.
+- Cifrado: debe poder activarse y desactivarse a discreción (decisión del
+  usuario). Nunca subir en claro lo que debía ir cifrado; listar y limpiar siempre
+  los dos destinos.
 - Ramas: la principal es `master` (decisión del usuario, no usar `main`). Para
   pruebas grandes, trabajar en una rama aparte y fusionar solo si funciona.
 
