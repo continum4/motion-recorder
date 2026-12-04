@@ -3,9 +3,9 @@
 Graba clips de video (con audio) cuando una cámara Tapo detecta movimiento y
 los sube a Google Drive con `rclone`. No usa la app ni la nube de TP-Link.
 
-**Estado:** Tasks 1 a 7 hechas y en uso con una cámara (Sala, Tapo C200). Falta la
-calibración con un día completo y la prueba con más cámaras (Task 8). El diseño y
-las tareas están en `PLAN.md`; el contexto para agentes, en `AGENTS.md`.
+**Estado:** Tasks 1 a 7 hechas y en uso con tres cámaras Tapo. Falta la
+calibración con un día completo (Task 8). El diseño, las tareas y la hoja de ruta
+están en `PLAN.md`; el contexto para agentes, en `AGENTS.md`.
 
 ## Por qué existe
 
@@ -179,9 +179,10 @@ CAMERAS=(
   permitted"; `stream2` aceptó 3 a la vez (no se probó el tope). Las conexiones
   extra no cortaron al servicio. No se midió si la app Tapo del móvil usa uno de
   esos cupos. Otros modelos y firmwares pueden variar.
-- Costo medido con una cámara: unos 9 % de un núcleo, 121 MB de RAM y unos 20 MB
-  de tmpfs para el buffer de 180 s. Con varias cámaras debería crecer de forma
-  lineal, pero **no se ha probado con más de una**.
+- Costo medido (buffer de 180 s): con una cámara, unos 9 % de un núcleo, 121 MB
+  de RAM y unos 20 MB de tmpfs; con tres, unos 26 % de un núcleo y 194 MB de RAM.
+  El tmpfs depende de la escena: unos 0,9 MB por segmento de 10 s con imagen
+  normal y menos de 0,1 MB con la imagen en negro.
 - Los clips van a `RCLONE_REMOTE/<cámara>/AAAA-MM-DD/`.
 - Las cámaras que solo se alcanzan por el protocolo propio de Tapo (`tapo://`,
   que usa la contraseña de la nube de Tapo y no la de la cuenta de cámara) tendrían

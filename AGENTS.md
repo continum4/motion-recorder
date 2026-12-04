@@ -9,13 +9,16 @@ los sube a Google Drive con `rclone`. Sin apps ni nube de TP-Link.
 
 ## Estado
 
-Tasks 1 a 7 hechas. El servicio de usuario `motion-recorder` está instalado
-(`systemctl --user link` + `enable --now`) y arranca solo con la sesión. **Seguir
-por la Task 8**: README ya completo; falta calibrar con un día real (revisar
-`journalctl --user -u motion-recorder | grep movimiento`), la prueba con persiana
-o sombra y una segunda cámara. Pendiente conocido: la contraseña RTSP es visible en la línea de comando
-de `ffmpeg` (`ps`, `systemctl status`); la solución prevista es un relé local
-(go2rtc).
+Tasks 1 a 7 hechas y en uso con tres cámaras (Sala, Entrada y Sanaderm; todas
+con la misma cuenta de cámara). El servicio de usuario `motion-recorder` está
+instalado (`systemctl --user link` + `enable --now`) y arranca solo con la sesión.
+Techo (cámara exterior solar) queda fuera: verla de forma continua agotaría su
+batería. Falta de la Task 8: calibrar con un día real y de noche (revisar
+`journalctl --user -u motion-recorder | grep movimiento`) y la prueba con
+persiana o sombra. **Después, seguir la hoja de ruta de `PLAN.md`.**
+
+Pendiente conocido: la contraseña RTSP es visible en la línea de comando de
+`ffmpeg` (`ps`, `systemctl status`). Es el primer punto de la hoja de ruta.
 
 Al mostrar la salida de `systemctl status` o `ps`, enmascarar siempre la URL
 RTSP (`sed -E 's#(rtsp://[^:/@ ]+:)[^@ ]+@#\1***@#g'`).

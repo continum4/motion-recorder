@@ -163,6 +163,19 @@ Piezas:
 - Bloqueo de la cámara por intentos de autenticación fallidos.
 - El audio depende de tener el micrófono activo en la app Tapo.
 
+## Hoja de ruta (acordada con el usuario, en este orden)
+1. **Quitar la contraseña de la línea de comando de `ffmpeg`.**
+2. **Panel web único** con dos vistas: configuración del detector (sensibilidad y
+   zonas ignoradas) y visualización de los clips de Drive. Ver las dos secciones
+   de ideas más abajo.
+3. **Cifrar los clips** con `rclone crypt`.
+4. **Revisar el recorte de los clips** y no perder el evento en curso al parar
+   el servicio.
+5. **Migración a la mini PC:** pendiente hasta tenerla.
+
+Descartado: credenciales distintas por cámara (todas usan la misma cuenta).
+Guardado aparte: rama `onvif` (eventos de la cámara), no se usará de momento.
+
 ## Ideas futuras (sin planificar)
 
 ### Panel para ver los clips de Drive
@@ -226,7 +239,7 @@ Objetivo: que Google (o quien acceda a tu cuenta de Drive) no pueda ver los vide
   dependencia y más código sin ventaja sobre `crypt`.
 
 ### Otras mejoras anotadas
-- **Credenciales por cámara** en `CAMERAS`, para cuentas de cámara distintas.
+- ~~Credenciales por cámara~~: descartado, todas las cámaras usan la misma cuenta.
 - **Relé local (go2rtc)** para que `ffmpeg` no reciba la contraseña en su línea
   de comando, y para cámaras que solo se alcanzan por `tapo://`.
 - **Eventos de la cámara** (ONVIF o pytapo) en lugar de, o junto con, el detector
