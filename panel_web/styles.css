@@ -63,6 +63,11 @@ select { width: auto; }
 canvas.grafica { width: 100%; height: 90px; margin-top: .4rem; background: #fafbfc; border: 1px solid var(--borde); border-radius: 4px; }
 .fila { display: flex; gap: 1rem; align-items: flex-end; margin-top: .4rem; }
 .nivel { font-size: .8rem; color: var(--suave); flex: 1; }
+#eventos details { background: var(--tarjeta); border: 1px solid var(--borde); border-radius: 8px; margin-bottom: .5rem; }
+#eventos summary { cursor: pointer; padding: .5rem .8rem; font-size: .9rem; }
+#eventos summary .resumen { color: var(--suave); font-size: .8rem; margin-left: .5rem; }
+#eventos .tabla { max-height: 320px; overflow: auto; border-top: 1px solid var(--borde); }
+#eventos .vacio { padding: .5rem .8rem; font-size: .85rem; color: var(--suave); }
 table { border-collapse: collapse; width: 100%; background: var(--tarjeta); font-size: .85rem; }
 th, td { text-align: left; padding: .35rem .6rem; border-bottom: 1px solid var(--borde); }
 th { color: var(--suave); font-weight: 500; }

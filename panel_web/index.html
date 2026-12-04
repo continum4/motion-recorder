@@ -38,10 +38,9 @@
       <div id="camaras" class="rejilla"></div>
 
       <h2>Eventos de las últimas 24 h</h2>
-      <table id="eventos">
-        <thead><tr><th>Hora</th><th>Cámara</th><th>Duración</th><th>Nivel máximo</th><th>Umbral</th><th>Clip</th></tr></thead>
-        <tbody></tbody>
-      </table>
+      <p class="ayuda">El "nivel típico" es la mediana de los niveles máximos: si casi todos los
+        eventos de una cámara son falsas alarmas, subir su umbral por encima de ese valor las quita.</p>
+      <div id="eventos"></div>
     </section>
 
     <section id="vista-clips" class="vista oculta">
@@ -73,7 +72,7 @@
       <div class="fila">
         <label>Umbral propio (‰) <input type="number" class="umbral" min="1" max="1000" placeholder="global"></label>
         <span class="nivel"></span>
-        <button class="quitar-zonas">Quitar zonas</button>
+        <button class="quitar-zonas">Borrar todas las zonas</button>
       </div>
     </article>
   </template>

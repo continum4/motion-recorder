@@ -249,33 +249,72 @@ function pintarGrafica(cam) {
   g.fillText(`umbral ${umbral} ‰`, 4 * escala, Math.max(12 * escala, y(umbral) - 4 * escala));
 }
 
-// --- eventos
+// --- eventos (plegables por cámara; se conserva qué secciones estaban abiertas)
+function mediana(nums) {
+  const v = nums.slice().sort((a, b) => a - b);
+  return v.length ? v[Math.floor(v.length / 2)] : 0;
+}
+
 async function cargarEventos() {
   let datos;
   try { datos = await api("/api/eventos?horas=24"); } catch (_) { return; }
-  const cuerpo = $("#eventos tbody");
-  cuerpo.replaceChildren();
-  for (const e of datos.eventos.slice().reverse()) {
-    const fila = document.createElement("tr");
-    const celdas = [
-      new Date(e.t * 1000).toLocaleString("es-MX", { dateStyle: "short", timeStyle: "medium" }),
-      e.camara, `${e.duracion} s`, `${e.nivel_max} ‰`, `${e.umbral} ‰`, e.clip || "—",
-    ];
-    celdas.forEach((texto, i) => {
-      const td = document.createElement("td");
-      td.textContent = texto;
-      if (i === 3 && e.nivel_max >= e.umbral * 4) td.className = "alto";
-      fila.appendChild(td);
-    });
-    cuerpo.appendChild(fila);
+  const cont = $("#eventos");
+  const abiertas = new Set([...cont.querySelectorAll("details[open]")].map((d) => d.dataset.camara));
+  cont.replaceChildren();
+  const porCamara = new Map();
+  for (const e of datos.eventos) {
+    if (!porCamara.has(e.camara)) porCamara.set(e.camara, []);
+    porCamara.get(e.camara).push(e);
   }
-  if (!datos.eventos.length) {
-    const fila = document.createElement("tr");
-    const td = document.createElement("td");
-    td.colSpan = 6;
-    td.textContent = "Sin eventos en las últimas 24 h.";
-    fila.appendChild(td);
-    cuerpo.appendChild(fila);
+  if (!porCamara.size) {
+    const p = document.createElement("p");
+    p.className = "vacio";
+    p.textContent = "Sin eventos en las últimas 24 h.";
+    cont.appendChild(p);
+    return;
+  }
+  for (const [camara, eventos] of [...porCamara].sort()) {
+    const niveles = eventos.map((e) => e.nivel_max);
+    const det = document.createElement("details");
+    det.dataset.camara = camara;
+    det.open = abiertas.has(camara);
+    const sum = document.createElement("summary");
+    const nombre = document.createElement("strong");
+    nombre.textContent = camara;
+    const resumen = document.createElement("span");
+    resumen.className = "resumen";
+    const clips = eventos.filter((e) => e.clip).length;
+    resumen.textContent = `${eventos.length} eventos · ${clips} clips · nivel típico ${mediana(niveles)} ‰ · máximo ${Math.max(...niveles)} ‰ · umbral ${eventos[eventos.length - 1].umbral} ‰`;
+    sum.append(nombre, resumen);
+    det.appendChild(sum);
+
+    const caja = document.createElement("div");
+    caja.className = "tabla";
+    const tabla = document.createElement("table");
+    const cab = document.createElement("tr");
+    for (const t of ["Hora", "Duración", "Nivel máximo", "Umbral", "Clip"]) {
+      const th = document.createElement("th");
+      th.textContent = t;
+      cab.appendChild(th);
+    }
+    tabla.appendChild(cab);
+    for (const e of eventos.slice().reverse()) {
+      const fila = document.createElement("tr");
+      const celdas = [
+        new Date(e.t * 1000).toLocaleString("es-MX", { dateStyle: "short", timeStyle: "medium" }),
+        `${e.duracion} s`, `${e.nivel_max} ‰`, `${e.umbral} ‰`, e.clip || "—",
+      ];
+      celdas.forEach((texto, i) => {
+        const td = document.createElement("td");
+        td.textContent = texto;
+        if (i === 2 && e.nivel_max >= e.umbral * 4) td.className = "alto";
+        fila.appendChild(td);
+      });
+      tabla.appendChild(fila);
+    }
+    caja.appendChild(tabla);
+    det.appendChild(caja);
+    cont.appendChild(det);
   }
 }
 
