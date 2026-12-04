@@ -21,6 +21,13 @@ STREAM_DETECT="stream2"
 MOTION_THRESHOLD=8
 MOTION_CONFIRM=3       # frames con movimiento (de los últimos 2x) para abrir un evento
 MOTION_END_SECONDS=5   # segundos sin movimiento para cerrarlo
+# Umbral propio de una cámara (opcional). Ejemplo: Entrada menos sensible
+MOTION_THRESHOLDS=(
+)
+# Zonas ignoradas por el detector (opcional): "Cámara|x,y,ancho,alto" en % de
+# la imagen (0-100). Ejemplo: "Sala|70,0,30,40" ignora la esquina superior derecha
+MOTION_MASKS=(
+)
 
 # Segundos de video incluidos antes y después del movimiento
 PRE_ROLL=10

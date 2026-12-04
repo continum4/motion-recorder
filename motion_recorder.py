@@ -42,6 +42,8 @@ ESQUEMA = {
     "MOTION_THRESHOLD": (int, 8),
     "MOTION_CONFIRM": (int, 3),
     "MOTION_END_SECONDS": (int, 5),
+    "MOTION_THRESHOLDS": (list, []),
+    "MOTION_MASKS": (list, []),
     "PRE_ROLL": (int, 10),
     "POST_ROLL": (int, 15),
     "MAX_CLIP_SECONDS": (int, 120),
@@ -185,7 +187,7 @@ def validar_config(crudo):
         if clave not in crudo:
             if defecto is None:
                 raise ConfigError(f"falta la clave obligatoria {clave}")
-            cfg[clave] = defecto
+            cfg[clave] = list(defecto) if isinstance(defecto, list) else defecto
             continue
         valor = crudo[clave]
         if tipo is list:
@@ -227,6 +229,8 @@ def validar_config(crudo):
             f"BUFFER_SECONDS debe ser al menos MAX_CLIP_SECONDS + 3 segmentos ({minimo})")
     validar_remoto(cfg["RCLONE_REMOTE"])
     cfg["CAMERAS"] = _parsear_camaras(cfg["CAMERAS"])
+    cfg["UMBRALES"] = _parsear_umbrales(cfg["MOTION_THRESHOLDS"], cfg["CAMERAS"])
+    cfg["MASCARAS"] = _parsear_mascaras(cfg["MOTION_MASKS"], cfg["CAMERAS"])
     return cfg
 
 
@@ -248,6 +252,50 @@ def validar_remoto(remoto):
                               f'"{nombre}:MotionRecorder"), no la raíz del remoto')
     if ".." in ruta.split("/"):
         raise ConfigError("RCLONE_REMOTE no puede contener '..'")
+
+
+def _camara_y_valor(elem, clave, camaras):
+    titulo, sep, valor = (p.strip() for p in elem.partition("|"))
+    if not sep or not titulo or not valor:
+        raise ConfigError(f'{clave}: elemento inválido {elem!r}')
+    if titulo not in camaras:
+        raise ConfigError(f"{clave}: la cámara {titulo!r} no está en CAMERAS")
+    return titulo, valor
+
+
+def _parsear_umbrales(elementos, camaras):
+    """MOTION_THRESHOLDS=("Cámara|N" ...): umbral propio de una cámara."""
+    umbrales = {}
+    for elem in elementos:
+        titulo, valor = _camara_y_valor(elem, "MOTION_THRESHOLDS", camaras)
+        try:
+            n = int(valor)
+        except ValueError:
+            raise ConfigError(f"MOTION_THRESHOLDS: {valor!r} no es un entero") from None
+        if not 1 <= n <= 1000:
+            raise ConfigError("MOTION_THRESHOLDS: el umbral debe estar entre 1 y 1000")
+        if titulo in umbrales:
+            raise ConfigError(f"MOTION_THRESHOLDS: {titulo!r} está repetida")
+        umbrales[titulo] = n
+    return umbrales
+
+
+def _parsear_mascaras(elementos, camaras):
+    """MOTION_MASKS=("Cámara|x,y,ancho,alto" ...): zonas ignoradas, en % (0-100)."""
+    mascaras = {}
+    for elem in elementos:
+        titulo, valor = _camara_y_valor(elem, "MOTION_MASKS", camaras)
+        try:
+            x, y, w, h = (int(v) for v in valor.split(","))
+        except ValueError:
+            raise ConfigError(f'MOTION_MASKS: {valor!r} debe ser "x,y,ancho,alto"') from None
+        if min(x, y) < 0 or w < 1 or h < 1 or x + w > 100 or y + h > 100:
+            raise ConfigError(f"MOTION_MASKS: la zona {valor!r} se sale de la imagen (0-100 %)")
+        mascaras.setdefault(titulo, []).append((x, y, w, h))
+    for titulo, zonas in mascaras.items():
+        if not indices_analizados(zonas):
+            raise ConfigError(f"MOTION_MASKS: las zonas de {titulo!r} cubren toda la imagen")
+    return mascaras
 
 
 def _parsear_camaras(elementos):
@@ -700,13 +748,33 @@ class DetectorNegro:
         return None
 
 
-def nivel_movimiento(anterior, actual):
+def indices_analizados(zonas):
+    """Índices de los píxeles (160x90) fuera de las zonas ignoradas.
+
+    `zonas` son rectángulos (x, y, ancho, alto) en % de la imagen. Devuelve None
+    si no hay zonas (se analiza todo).
+    """
+    if not zonas:
+        return None
+    ignorar = bytearray(PIXELES)
+    for x, y, w, h in zonas:
+        x0, x1 = x * ANCHO // 100, min(ANCHO, -(-(x + w) * ANCHO // 100))
+        y0, y1 = y * ALTO // 100, min(ALTO, -(-(y + h) * ALTO // 100))
+        for fila in range(y0, y1):
+            ignorar[fila * ANCHO + x0:fila * ANCHO + x1] = b"\x01" * (x1 - x0)
+    return [i for i in range(PIXELES) if not ignorar[i]]
+
+
+def nivel_movimiento(anterior, actual, indices=None):
     """Píxeles que cambian entre dos frames, en ‰ (milésimas del total).
 
     Se resta el cambio medio de brillo, así un encendido de luz o el
     autoajuste de exposición de la cámara no cuentan como movimiento.
     """
-    difs = [a - b for a, b in zip(actual, anterior)]
+    if indices is None:
+        difs = [a - b for a, b in zip(actual, anterior)]
+    else:
+        difs = [actual[i] - anterior[i] for i in indices]
     media = sum(difs) / len(difs)
     cambiados = sum(1 for d in difs if abs(d - media) > DIF_PIXEL)
     return 1000 * cambiados // len(difs)
@@ -720,7 +788,8 @@ class DetectorMovimiento:
     Fin: `fin_segundos` sin ningún frame activo.
     """
 
-    def __init__(self, umbral, confirmar=3, fin_segundos=5):
+    def __init__(self, umbral, confirmar=3, fin_segundos=5, zonas=None):
+        self.indices = indices_analizados(zonas)
         self.umbral = umbral
         self.confirmar = confirmar
         self.fin_segundos = fin_segundos
@@ -744,7 +813,7 @@ class DetectorMovimiento:
         if self.anterior is None:
             self.anterior = frame
             return 0, "quieto", []
-        nivel = nivel_movimiento(self.anterior, frame)
+        nivel = nivel_movimiento(self.anterior, frame, self.indices)
         self.anterior = frame
         if nivel > MAX_CAMBIO_LUZ:
             estado = "luz"
@@ -768,6 +837,33 @@ class DetectorMovimiento:
             eventos.append(("fin", self.ultimo_activo))
             self.ventana.clear()
         return nivel, estado, eventos
+
+
+def carpeta_estado():
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    if not base or not os.path.isdir(base):
+        base = f"/tmp/motion-recorder-{os.getuid()}"
+    ruta = os.path.join(base, "motion-recorder", "estado")
+    os.makedirs(ruta, mode=0o700, exist_ok=True)
+    return ruta
+
+
+def escribir_estado_camara(titulo, datos, carpeta=None):
+    """Estado en vivo del detector (lo lee el panel). Escritura atómica."""
+    ruta = os.path.join(carpeta or carpeta_estado(), nombre_seguro(titulo) + ".json")
+    tmp = ruta + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(datos, f)
+    os.replace(tmp, ruta)
+
+
+def leer_estado_camara(titulo, carpeta=None):
+    ruta = os.path.join(carpeta or carpeta_estado(), nombre_seguro(titulo) + ".json")
+    try:
+        with open(ruta, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
 
 
 def comando_detector(cfg, entrada):
@@ -806,7 +902,12 @@ class VigiladorMovimiento(SupervisorFFmpeg):
         self._max_evento = 0
         self.url = construir_url(cfg, ip, cfg["STREAM_DETECT"])
         self.detector = DetectorMovimiento(
-            cfg["MOTION_THRESHOLD"], cfg["MOTION_CONFIRM"], cfg["MOTION_END_SECONDS"])
+            cfg.get("UMBRALES", {}).get(titulo, cfg["MOTION_THRESHOLD"]),
+            cfg["MOTION_CONFIRM"], cfg["MOTION_END_SECONDS"],
+            zonas=cfg.get("MASCARAS", {}).get(titulo))
+        self.exportar_estado = False
+        self._estado_t = 0.0
+        self._estado_niveles = []
         self.al_evento = al_evento or self._evento_por_defecto
         self.depurar = depurar
         self.stdout = subprocess.PIPE
@@ -836,6 +937,15 @@ class VigiladorMovimiento(SupervisorFFmpeg):
             if self.detector.en_evento:
                 self._max_evento = max(self._max_evento, nivel)
             brillo = brillo_medio(frame)
+            if self.exportar_estado:
+                self._estado_niveles.append(nivel)
+                if t - self._estado_t >= 1:
+                    escribir_estado_camara(self.titulo, {
+                        "t": t, "niveles": self._estado_niveles,
+                        "umbral": self.detector.umbral,
+                        "en_evento": self.detector.en_evento, "brillo": brillo,
+                        "negro": bool(self.negro and self.negro.desde is not None)})
+                    self._estado_t, self._estado_niveles = t, []
             if self.negro is not None:
                 cambio = self.negro.procesar(brillo, t)
                 if cambio == "negro":
@@ -1511,6 +1621,7 @@ def ejecutar_servicio(cfg, camaras, buffer=True, detector=True, depurar=False):
         if detector:
             vigilador = VigiladorMovimiento(titulo, ip, cfg, parar, auth=auth,
                                             depurar=depurar)
+            vigilador.exportar_estado = not depurar
             piezas.append(vigilador)
             if buffer and not depurar:
                 plan = PlanificadorClips(cfg["PRE_ROLL"], cfg["POST_ROLL"],
