@@ -28,6 +28,11 @@ button {
 }
 button:hover { border-color: var(--acento); }
 button.principal { background: var(--acento); color: #fff; border-color: var(--acento); }
+button.peligro { color: var(--alerta); border-color: #fca5a5; }
+button.peligro:hover { background: #fee2e2; border-color: var(--alerta); }
+#mensaje-clips { font-size: .85rem; }
+#mensaje-clips.error { color: var(--alerta); }
+#mensaje-clips.ok { color: var(--ok); }
 button:disabled { opacity: .5; cursor: wait; }
 .pestana.activa { background: var(--texto); color: #fff; border-color: var(--texto); }
 .oculta { display: none !important; }

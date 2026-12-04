@@ -48,6 +48,7 @@
         <label>Cámara <select id="filtro-camara"><option value="">Todas</option></select></label>
         <label>Día <select id="filtro-dia"><option value="">Todos</option></select></label>
         <button id="actualizar-clips">Actualizar</button>
+        <button id="borrar-visibles" class="peligro">Eliminar los visibles</button>
         <span id="resumen-clips"></span>
       </div>
       <div class="clips">
@@ -55,7 +56,11 @@
         <div class="reproductor">
           <video id="video" controls preload="none"></video>
           <p id="video-titulo">Elige un clip de la lista.</p>
-          <a id="video-descargar" class="oculta">Descargar</a>
+          <div class="acciones">
+            <a id="video-descargar" class="oculta">Descargar</a>
+            <button id="video-borrar" class="peligro oculta">Eliminar este clip</button>
+            <span id="mensaje-clips" role="status"></span>
+          </div>
         </div>
       </div>
     </section>

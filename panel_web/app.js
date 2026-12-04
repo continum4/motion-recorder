@@ -4,7 +4,7 @@
 
 const ESCALARES = ["MOTION_THRESHOLD", "MOTION_CONFIRM", "MOTION_END_SECONDS", "PRE_ROLL", "POST_ROLL"];
 const PUNTOS = 120;            // segundos de historial en la gráfica
-const estado = { config: null, camaras: {}, clips: [] };
+const estado = { config: null, camaras: {}, clips: [], clipActual: null };
 
 const $ = (sel, raiz = document) => raiz.querySelector(sel);
 
@@ -37,6 +37,8 @@ document.addEventListener("DOMContentLoaded", () => {
   $("#actualizar-clips").addEventListener("click", () => cargarClips(true));
   $("#filtro-camara").addEventListener("change", pintarClips);
   $("#filtro-dia").addEventListener("change", pintarClips);
+  $("#borrar-visibles").addEventListener("click", () => borrarClips(clipsVisibles()));
+  $("#video-borrar").addEventListener("click", () => estado.clipActual && borrarClips([estado.clipActual]));
   iniciar();
 });
 
@@ -378,13 +380,20 @@ function rellenarFiltro(sel, valores) {
   if (valores.includes(actual)) s.value = actual;
 }
 
-function pintarClips() {
+function clipsVisibles() {
   const cam = $("#filtro-camara").value;
   const dia = $("#filtro-dia").value;
+  return estado.clips.filter((c) => (!cam || c.camara === cam) && (!dia || c.fecha === dia));
+}
+
+function pintarClips() {
   const lista = $("#lista-clips");
   lista.replaceChildren();
   let diaActual = null;
-  const visibles = estado.clips.filter((c) => (!cam || c.camara === cam) && (!dia || c.fecha === dia));
+  const visibles = clipsVisibles();
+  const boton = $("#borrar-visibles");
+  boton.textContent = `Eliminar los ${visibles.length} visibles`;
+  boton.disabled = !visibles.length;
   for (const c of visibles) {
     if (c.fecha !== diaActual) {
       diaActual = c.fecha;
@@ -413,7 +422,50 @@ function pintarClips() {
   }
 }
 
+function mensajeClips(texto, tipo = "") {
+  const m = $("#mensaje-clips");
+  m.textContent = texto;
+  m.className = tipo;
+}
+
+async function borrarClips(clips) {
+  if (!clips.length) return;
+  const cam = $("#filtro-camara").value || "todas las cámaras";
+  const dia = $("#filtro-dia").value || "todos los días";
+  const texto = clips.length === 1
+    ? `¿Enviar a la papelera de Drive el clip ${clips[0].camara} ${clips[0].fecha} ${clips[0].hora}?`
+    : `¿Enviar a la papelera de Drive ${clips.length} clips (${cam}, ${dia})?`;
+  if (!confirm(`${texto}\n\nSe pueden recuperar desde la papelera de Drive durante 30 días.`)) return;
+  const botones = [$("#borrar-visibles"), $("#video-borrar")];
+  botones.forEach((b) => { b.disabled = true; });
+  mensajeClips(`Eliminando ${clips.length}…`);
+  try {
+    const r = await api("/api/clips/borrar", {
+      method: "POST", body: JSON.stringify({ rutas: clips.map((c) => c.ruta) }),
+    });
+    if (estado.clipActual && r.borrados.includes(estado.clipActual.ruta)) {
+      const v = $("#video");
+      v.removeAttribute("src");
+      v.load();
+      estado.clipActual = null;
+      $("#video-titulo").textContent = "Elige un clip de la lista.";
+      $("#video-descargar").classList.add("oculta");
+      $("#video-borrar").classList.add("oculta");
+    }
+    const extra = r.rechazados.length ? ` (${r.rechazados.length} ya no estaban)` : "";
+    mensajeClips(`${r.borrados.length} enviados a la papelera${extra}.`, "ok");
+    await cargarClips(true);
+  } catch (e) {
+    mensajeClips(`No se eliminaron: ${e.message}`, "error");
+  } finally {
+    botones.forEach((b) => { b.disabled = false; });
+    pintarClips();
+  }
+}
+
 function reproducir(clip, li) {
+  estado.clipActual = clip;
+  mensajeClips("");
   document.querySelectorAll("#lista-clips li.activo").forEach((x) => x.classList.remove("activo"));
   li.classList.add("activo");
   const url = `/api/video?ruta=${encodeURIComponent(clip.ruta)}`;
@@ -424,4 +476,5 @@ function reproducir(clip, li) {
   const a = $("#video-descargar");
   a.href = `${url}&descargar=1`;
   a.classList.remove("oculta");
+  $("#video-borrar").classList.remove("oculta");
 }
