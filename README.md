@@ -78,6 +78,7 @@ parser propio lee sin ejecutar nada; no se usa `source`.
 | `LOCAL_QUEUE_MAX_MB` | 2048 | Tope de la cola local; al superarlo se borran los más viejos |
 | `NOTIFY_UPLOAD` | 0 | 1 = avisar de cada clip subido |
 | `NO_CLIPS_ALERT_HOURS` | 0 | Avisar si una cámara pasa tantas horas sin clips (0 = no) |
+| `BLACK_ALERT_MINUTES` | 10 | Avisar si la imagen pasa tantos minutos en negro, por ejemplo con el modo privacidad (0 = no) |
 
 ## Uso
 
@@ -123,6 +124,9 @@ journalctl --user -u motion-recorder | grep "movimiento"
   esos eventos y sube `MOTION_THRESHOLD` por encima de ellos.
 - Si se escapan movimientos reales, bájalo. Usa `--debug` para ver el nivel de
   cada frame (con el servicio parado, o la cámara tendrá más conexiones abiertas).
+- Con el modo privacidad de la app Tapo la cámara sigue enviando video, pero en
+  negro: no habrá clips. El servicio avisa tras `BLACK_ALERT_MINUTES` y otra vez
+  cuando la imagen vuelve. `--debug` muestra el brillo de cada frame (0 a 255).
 - Los cambios de brillo global (encender una luz) se compensan y un cambio de más
   del 60 % de la imagen se trata como luz y se ignora.
 

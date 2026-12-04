@@ -53,6 +53,7 @@ ESQUEMA = {
     "LOCAL_QUEUE_MAX_MB": (int, 2048),
     "NOTIFY_UPLOAD": (int, 0),
     "NO_CLIPS_ALERT_HOURS": (int, 0),
+    "BLACK_ALERT_MINUTES": (int, 10),
 }
 
 
@@ -611,6 +612,42 @@ DIF_PIXEL = 25          # niveles de gris que debe cambiar un píxel para contar
 MAX_CAMBIO_LUZ = 600    # ‰: si cambia más de esto se asume un cambio de luz
 
 
+BRILLO_NEGRO = 3   # brillo medio (0-255) por debajo del cual la imagen es negra
+
+
+def brillo_medio(frame):
+    """Brillo medio de un frame en gris (0-255)."""
+    return sum(frame) // len(frame)
+
+
+class DetectorNegro:
+    """Detecta una imagen en negro sostenida (modo privacidad o lente tapada).
+
+    Devuelve 'negro' una sola vez cuando la imagen lleva `segundos` en negro y
+    'restablecido' cuando vuelve a verse. El estado se conserva entre
+    reconexiones de ffmpeg para no repetir avisos.
+    """
+
+    def __init__(self, segundos, umbral=BRILLO_NEGRO):
+        self.segundos, self.umbral = segundos, umbral
+        self.desde = None
+        self.avisado = False
+
+    def procesar(self, brillo, t):
+        if brillo <= self.umbral:
+            if self.desde is None:
+                self.desde = t
+            if not self.avisado and t - self.desde >= self.segundos:
+                self.avisado = True
+                return "negro"
+            return None
+        self.desde = None
+        if self.avisado:
+            self.avisado = False
+            return "restablecido"
+        return None
+
+
 def nivel_movimiento(anterior, actual):
     """Píxeles que cambian entre dos frames, en ‰ (milésimas del total).
 
@@ -725,6 +762,8 @@ class VigiladorMovimiento(SupervisorFFmpeg):
         self.sin_actividad = 20
         self._ultimo_frame = 0.0
         self._inicio_evento = None
+        minutos = cfg.get("BLACK_ALERT_MINUTES", 0)
+        self.negro = DetectorNegro(minutos * 60) if minutos > 0 else None
 
     def comando(self):
         return comando_detector(self.cfg, self.url)
@@ -744,11 +783,20 @@ class VigiladorMovimiento(SupervisorFFmpeg):
             self._niveles.append(nivel)
             if self.detector.en_evento:
                 self._max_evento = max(self._max_evento, nivel)
+            brillo = brillo_medio(frame)
+            if self.negro is not None:
+                cambio = self.negro.procesar(brillo, t)
+                if cambio == "negro":
+                    avisar(f"[{self.titulo}] la imagen lleva {self.negro.segundos // 60} "
+                           "min en negro: ¿modo privacidad activado o lente tapada?")
+                elif cambio == "restablecido":
+                    avisar(f"[{self.titulo}] la imagen volvió a verse")
             if self.depurar:
                 barra = "#" * min(nivel // 4, 40)
                 marca = "EVENTO" if self.detector.en_evento else "      "
                 print(f"[{self.titulo}] {hora(t)} nivel={nivel:4d}‰ "
-                      f"umbral={self.detector.umbral} {estado:6s} {marca} {barra}",
+                      f"umbral={self.detector.umbral} {estado:6s} {marca} "
+                      f"brillo={brillo:3d} {barra}",
                       flush=True)
             for tipo, ti in eventos:
                 self.al_evento(self.titulo, tipo, ti)

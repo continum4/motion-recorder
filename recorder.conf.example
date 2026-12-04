@@ -46,3 +46,4 @@ LOCAL_QUEUE_MAX_MB=2048
 # Notificaciones de escritorio opcionales
 NOTIFY_UPLOAD=0          # 1 = avisar cada vez que se sube un clip
 NO_CLIPS_ALERT_HOURS=0   # avisar si una cámara pasa tantas horas sin clips (0 = desactivado)
+BLACK_ALERT_MINUTES=10   # avisar si la imagen pasa tantos minutos en negro, p. ej. modo privacidad (0 = desactivado)
