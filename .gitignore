@@ -11,3 +11,6 @@ __pycache__/
 *.mp4
 *.ts
 tmp/
+
+# Informes de revisión locales
+semantic-review/
