@@ -113,3 +113,31 @@ class EstadoTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RafagaTest(unittest.TestCase):
+    def test_descarta_frames_que_llegan_demasiado_rapido(self):
+        import io as _io
+        c = cfg()
+        # 100 frames en 1 s de reloj (ráfaga), luego 10 frames normales a 5 fps
+        tiempos = [i / 100 for i in range(100)] + [1 + i / 5 for i in range(10)]
+        reloj = iter(tiempos)
+        v = mr.VigiladorMovimiento("Sala", "1.1.1.1", c, None, reloj=lambda: next(reloj))
+        proc = type("P", (), {"stdout": _io.BytesIO(plano() * len(tiempos))})()
+        v._leer(proc)
+        self.assertEqual(v.descartados, 100 - mr.MAX_FRAMES_POR_SEGUNDO)
+
+    def test_no_descarta_frames_normales_que_llegan_juntos(self):
+        import io as _io
+        c = cfg()
+        # 5 fps, pero llegan de dos en dos (variación normal de la tubería)
+        tiempos = sorted([s + d for s in range(10) for d in (0.0, 0.01, 0.4, 0.41, 0.8)])
+        reloj = iter(tiempos)
+        v = mr.VigiladorMovimiento("Sala", "1.1.1.1", c, None, reloj=lambda: next(reloj))
+        proc = type("P", (), {"stdout": _io.BytesIO(plano() * len(tiempos))})()
+        v._leer(proc)
+        self.assertEqual(v.descartados, 0)
+
+    def test_el_comando_del_detector_usa_reloj_local(self):
+        cmd = mr.comando_detector({}, "/x.ffconcat")
+        self.assertLess(cmd.index("-use_wallclock_as_timestamps"), cmd.index("-i"))

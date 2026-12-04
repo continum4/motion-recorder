@@ -707,6 +707,7 @@ class GrabadorBuffer(SupervisorFFmpeg):
 # ---------------------------------------------------------------------------
 
 ANCHO, ALTO, FPS_DETECCION = 160, 90, 5
+MAX_FRAMES_POR_SEGUNDO = 8   # tope ante ráfagas de frames duplicados
 PIXELES = ANCHO * ALTO
 DIF_PIXEL = 25          # niveles de gris que debe cambiar un píxel para contar
 MAX_CAMBIO_LUZ = 600    # ‰: si cambia más de esto se asume un cambio de luz
@@ -870,6 +871,9 @@ def comando_detector(cfg, entrada):
     """ffmpeg -> frames en gris 160x90 a 5 fps por stdout (sin audio)."""
     return [
         "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "warning",
+        # Reloj local: algunas cámaras envían marcas de tiempo erróneas y el
+        # filtro fps las rellenaría con cientos de frames duplicados por segundo.
+        "-use_wallclock_as_timestamps", "1",
         *OPCIONES_ENTRADA, "-i", entrada, "-map", "0:v:0", "-an",
         "-vf", f"fps={FPS_DETECCION},scale={ANCHO}:{ALTO}:flags=area,format=gray",
         "-f", "rawvideo", "-pix_fmt", "gray", "-",
@@ -913,6 +917,8 @@ class VigiladorMovimiento(SupervisorFFmpeg):
         self.stdout = subprocess.PIPE
         self.sin_actividad = 20
         self._ultimo_frame = 0.0
+        self._procesados = deque()   # instantes de los frames del último segundo
+        self.descartados = 0
         self._inicio_evento = None
         minutos = cfg.get("BLACK_ALERT_MINUTES", 0)
         self.negro = DetectorNegro(minutos * 60) if minutos > 0 else None
@@ -932,6 +938,15 @@ class VigiladorMovimiento(SupervisorFFmpeg):
         for frame in leer_frames(proc.stdout):
             t = self.reloj()
             self._ultimo_frame = t
+            # Tope de seguridad: si en el último segundo ya se procesaron más
+            # frames de los pedidos (con margen para la variación normal), se
+            # descarta este para no gastar CPU en duplicados.
+            while self._procesados and t - self._procesados[0] >= 1:
+                self._procesados.popleft()
+            if len(self._procesados) >= MAX_FRAMES_POR_SEGUNDO:
+                self.descartados += 1
+                continue
+            self._procesados.append(t)
             nivel, estado, eventos = self.detector.procesar(frame, t)
             self._niveles.append(nivel)
             if self.detector.en_evento:
