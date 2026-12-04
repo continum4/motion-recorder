@@ -91,10 +91,11 @@ Piezas:
   con `ffmpeg -f concat`, copiando el video y pasando el audio a AAC.
 - Hecho. Los clips quedan en `CLIPS_DIR` (por defecto
   `~/.local/share/motion-recorder/clips`), escritos como `.part` y renombrados al
-  terminar. Se copian segmentos completos, así que un clip dura hasta ~12 s más
+  terminar. Actualizado después: el clip se recorta a la ventana pedida (ver hoja
+  de ruta, punto 4). Antes se copiaban segmentos completos, hasta ~12 s más
   por cada extremo que la ventana pedida. `BUFFER_SECONDS` debe ser al menos
   `MAX_CLIP_SECONDS + 3 segmentos` (por defecto 180 s, unos 25 a 30 MB de RAM).
-  Al parar el servicio se pierde el evento que esté en curso.
+  Al parar el servicio se guarda el evento que esté en curso (hoja de ruta, punto 4).
 - Guía: `-movflags +faststart`, nombre `Sala_YYYYmmdd_HHMMSS.mp4`, duración
   máxima y fusión de eventos seguidos.
 - Pruebas: reproducible con audio y video sincronizados, incluye los segundos
@@ -163,57 +164,40 @@ Piezas:
 - El audio depende de tener el micrófono activo en la app Tapo.
 
 ## Hoja de ruta (acordada con el usuario, en este orden)
-1. ~~Quitar la contraseña de la línea de comando de `ffmpeg`~~. **Hecho:** la URL
-   va en un archivo `ffconcat` (600, en tmpfs). go2rtc descartado: su RTSP y su API
-   no piden contraseña desde localhost y la API expone las URL con contraseña.
-2. **Hecho (primera versión):** `panel.py` y `panel_web/`. **Panel web único** con dos vistas: configuración del detector (sensibilidad y
-   zonas ignoradas) y visualización de los clips de Drive. Ver las dos secciones
-   de ideas más abajo.
-3. **Cifrar los clips** con `rclone crypt`.
-4. **Revisar el recorte de los clips** y no perder el evento en curso al parar
-   el servicio.
-5. **Migración a la mini PC:** pendiente hasta tenerla.
+1. **Hecho: contraseña fuera de la línea de comando de `ffmpeg`.** La URL va en un
+   archivo `ffconcat` (600, en tmpfs). go2rtc descartado: su RTSP y su API no
+   piden contraseña desde localhost y la API expone las URL con contraseña.
+2. **Hecho: panel web** (`panel.py`, `panel_web/`, `systemd/motion-recorder-panel.service`).
+   - Vista Detector: nivel en vivo, sensibilidad global y por cámara, zonas
+     ignoradas, eventos de 24 h plegables por cámara.
+   - Vista Clips: listado de Drive por día, reproducción, descarga y borrado
+     **uno por uno** (a la papelera de Drive; el servidor solo acepta una ruta del
+     listado y no borra carpetas para no chocar con una subida en curso).
+   - Temas claro, oscuro y "sistema".
+   - Solo `127.0.0.1`, token en cookie, comprobación de `Host` y `Origin`.
+3. **Hecho: recorte de los clips y evento en curso al parar.**
+   - El clip se recorta a `[desde, hasta]` con `-ss`/`-t` sobre la unión de
+     segmentos, sin recodificar. Las Tapo dan un fotograma clave cada 2 s; el
+     inicio se adelanta 1 s por el redondeo del nombre del segmento. Medido: una
+     ventana de 20 s da un clip de 21 s (antes, 31 s).
+   - Al recibir SIGTERM, cada armador espera a que el buffer cierre su último
+     segmento y guarda las ventanas pendientes y la del evento en curso, cortadas
+     en ese instante. El servicio da 25 s en total para terminar (la unidad, 30).
+4. **Cifrar los clips** con `rclone crypt` (el usuario lo dejó para el final).
+5. **Migración a la mini PC:** pendiente hasta tenerla. Incluye el acceso al panel
+   desde fuera con un túnel con autenticación.
 
 Descartado: credenciales distintas por cámara (todas usan la misma cuenta).
 Guardado aparte: rama `onvif` (eventos de la cámara), no se usará de momento.
+Fuera de alcance: Techo (TC80 solar de batería, sin RTSP).
 
 ## Ideas futuras (sin planificar)
 
-### Panel para ver los clips de Drive
-Necesidad: un panel que se conecte a Drive y muestre los videos.
-- Que muestre, como mínimo: lista por cámara y fecha, reproducción en el
-  navegador, espacio usado y clips próximos a vencer (lo que ya calcula `--status`).
-- Opciones a evaluar, de menor a mayor esfuerzo:
-  1. `rclone serve http` o `rclone serve webdav` sobre el remoto `motion:`
-     (reutiliza el token existente y no necesita OAuth nuevo). Sirve como visor
-     básico; hay que verificar si reproduce MP4 con audio directamente.
-  2. Un panel propio en Python (solo biblioteca estándar) que consulte `rclone
-     lsjson` y sirva los videos con `rclone cat`. Sin dependencias nuevas.
-  3. Un panel web con login de Google. Pregunta abierta: con el scope `drive.file`
-     solo se ven los archivos de la misma aplicación (client ID); hay que
-     comprobar si un client ID de tipo "aplicación web" del mismo proyecto cuenta
-     como la misma aplicación. Si no, el panel no vería los clips.
-- Seguridad: si el panel sale de la red local, exige autenticación y HTTPS; no
-  exponer `rclone serve` sin usuario y contraseña.
-- Reproducción: los clips son MP4 con H.264 y AAC, compatibles con navegadores.
-
-### Panel para ajustar la sensibilidad del detector
-Necesidad: reducir falsas alarmas sin editar `recorder.conf` a mano.
-- La sensibilidad que cuenta es la del detector propio (`MOTION_THRESHOLD`,
-  `MOTION_CONFIRM`, `MOTION_END_SECONDS`), no la de la app Tapo.
-- Funciones:
-  1. Editar esos parámetros y reiniciar el servicio con un botón.
-  2. Gráfica del nivel de movimiento en vivo con la línea del umbral.
-  3. Lista de eventos recientes con su nivel máximo (ya está en el log).
-  4. **Zonas ignoradas:** marcar sobre la imagen áreas a no analizar (ventana,
-     persiana, tele). Suele quitar más falsas alarmas que subir el umbral, que
-     afecta a toda la imagen. Requiere programar una máscara en el detector.
-- Seguridad: el config contiene `CAM_PASS`. El panel debe escuchar solo en la red
-  local, pedir contraseña y no mostrar ni devolver nunca la contraseña de la cámara.
-  Al escribir el config, conservar permisos 600 y validar con el mismo parser.
-- Podría ser el mismo panel que el de los clips de Drive.
-- Referencia de calibración: en Sala, una persona pasando da de 36 a 131 ‰ y el
-  reposo de 0 a 2 ‰.
+### Paneles (hechos)
+El panel de clips y el de sensibilidad se unieron en un solo panel web: ver la
+hoja de ruta, punto 2. Elegida la opción del panel propio en Python que usa
+`rclone lsjson` y `rclone cat`, sin OAuth nuevo. Referencia de calibración: en
+Sala, una persona pasando da de 36 a 131 ‰ y el reposo de 0 a 2 ‰.
 
 ### Cifrar los clips antes de subirlos a Drive
 Objetivo: que Google (o quien acceda a tu cuenta de Drive) no pueda ver los videos.
@@ -241,11 +225,11 @@ Objetivo: que Google (o quien acceda a tu cuenta de Drive) no pueda ver los vide
 
 ### Otras mejoras anotadas
 - ~~Credenciales por cámara~~: descartado, todas las cámaras usan la misma cuenta.
-- **Relé local (go2rtc)** para que `ffmpeg` no reciba la contraseña en su línea
-  de comando, y para cámaras que solo se alcanzan por `tapo://`.
-- **Eventos de la cámara** (ONVIF o pytapo) en lugar de, o junto con, el detector
-  por software.
-- **Recorte exacto de los clips** (hoy son segmentos completos, de 10 a 12 s de más
-  por extremo). Exigiría cortar en keyframes o recodificar.
-- **Vaciar el evento en curso al parar el servicio**, para no perder el clip de un
-  evento que coincida con un reinicio.
+- ~~Relé local (go2rtc)~~: descartado (ver hoja de ruta, punto 1). Seguiría
+  haciendo falta para cámaras que solo se alcanzan por `tapo://`.
+- **Eventos de la cámara** (ONVIF o pytapo): probado en la rama `onvif`; la
+  detección de personas podría servir como filtro opcional.
+- ~~Recorte exacto de los clips~~ y ~~vaciar el evento en curso al parar~~: hechos
+  (hoja de ruta, punto 3).
+- **Pruebas del JavaScript del panel:** hoy no hay pruebas automáticas de la
+  interfaz; solo del servidor.

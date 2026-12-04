@@ -3,9 +3,9 @@
 Graba clips de video (con audio) cuando una cámara Tapo detecta movimiento y
 los sube a Google Drive con `rclone`. No usa la app ni la nube de TP-Link.
 
-**Estado:** Tasks 1 a 7 hechas y en uso con tres cámaras Tapo. Falta la
-calibración con un día completo (Task 8). El diseño, las tareas y la hoja de ruta
-están en `PLAN.md`; el contexto para agentes, en `AGENTS.md`.
+**Estado:** en uso con tres cámaras Tapo, con panel web local. Falta la
+calibración con un día completo y de noche. El diseño, las tareas y la hoja de
+ruta están en `PLAN.md`; el contexto para agentes, en `AGENTS.md`.
 
 ## Por qué existe
 
@@ -29,9 +29,13 @@ cámara ─ stream2 (baja res.)  ─► detector de movimiento ──► eventos
   y pasa el audio G.711 a AAC. Conserva los últimos `BUFFER_SECONDS`.
 - **Detector:** lee frames en gris de 160x90 a 5 fps de `stream2` y mide qué
   fracción de la imagen cambia entre frames, compensando cambios de brillo.
-- **Clips:** une los segmentos que cubren el evento sin recodificar. Los eventos
-  cercanos se fusionan en un solo clip. Un clip dura más que la ventana pedida,
-  porque se copian segmentos completos (de 10 a 12 s).
+- **Clips:** une los segmentos que cubren el evento y los recorta a
+  `PRE_ROLL` + evento + `POST_ROLL`, sin recodificar. El inicio se adelanta 1 s
+  (la hora del segmento se redondea al segundo) y, como el video empieza en un
+  fotograma clave, puede incluir hasta unos 2 s más. Los eventos cercanos se
+  fusionan en un solo clip. Al detener o reiniciar el servicio (también al
+  guardar desde el panel) se guarda el clip del movimiento que estuviera en
+  curso, cortado en ese momento.
 - **Subida:** `rclone copy` verifica el hash y el clip local se borra solo si la
   subida salió bien. Sin red o con un fallo de autenticación, el clip queda en la
   cola y se reintenta con espera creciente.

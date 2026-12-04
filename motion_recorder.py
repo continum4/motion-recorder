@@ -1037,8 +1037,26 @@ def nombre_clip(titulo, desde):
     return f"{nombre_seguro(titulo)}_{time.strftime(FORMATO_SEGMENTO, time.localtime(desde))}.mp4"
 
 
+MARGEN_RECORTE = 1.0   # s: el nombre del segmento redondea su hora al segundo
+
+
+def recorte(t0, desde, hasta):
+    """(inicio, duración) del recorte dentro de los segmentos unidos.
+
+    `t0` es la hora de inicio del primer segmento (de su nombre, redondeada hacia
+    abajo al segundo). Se empieza MARGEN_RECORTE antes de lo pedido para no
+    perder pre-roll por ese redondeo. Sin recodificar, ffmpeg empieza además en el
+    fotograma clave anterior (unos 2 s como mucho en las Tapo).
+    """
+    inicio = max(0.0, desde - t0 - MARGEN_RECORTE)
+    return inicio, max(1.0, hasta - (t0 + inicio))
+
+
 def armar_clip(titulo, carpeta, desde, hasta, destino, ffmpeg="ffmpeg"):
     """Une los segmentos con ffmpeg (copia de video y audio) y devuelve la ruta.
+
+    Recorta la unión a [desde, hasta]: el clip dura lo pedido más, como mucho,
+    el margen de redondeo y la distancia al fotograma clave anterior.
 
     Escribe a un archivo `.part` y lo renombra al terminar, para que nadie vea
     un clip a medias. Devuelve None si no hay segmentos o ffmpeg falla.
@@ -1060,9 +1078,12 @@ def armar_clip(titulo, carpeta, desde, hasta, destino, ffmpeg="ffmpeg"):
     try:
         with open(lista, "w", encoding="utf-8") as f:
             f.writelines(_linea_concat(r) for r in segmentos)
+        t0 = tiempo_de_segmento(segmentos[0])
+        inicio, duracion = recorte(t0 if t0 is not None else desde, desde, hasta)
         r = subprocess.run(
             [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
-             "-f", "concat", "-safe", "0", "-i", lista, "-map", "0", "-c", "copy",
+             "-f", "concat", "-safe", "0", "-ss", f"{inicio:.3f}", "-i", lista,
+             "-t", f"{duracion:.3f}", "-map", "0", "-c", "copy",
              "-movflags", "+faststart", "-f", "mp4", parcial],
             capture_output=True, text=True, timeout=300)
         if r.returncode != 0:
@@ -1120,6 +1141,22 @@ class PlanificadorClips:
             desde += self.maximo
         piezas.append((desde, hasta))
         return piezas
+
+    def vaciar(self, ahora):
+        """Al parar el servicio: todas las ventanas pendientes y la del evento en
+        curso, cortadas en `ahora` (el post-roll futuro ya no se puede grabar)."""
+        with self._lock:
+            ventanas = [(d, min(h, ahora)) for d, h in self._pendientes]
+            a = self._actual
+            if a is not None:
+                fin = ahora if a["activo"] else min(a["fin"] + self.post, ahora)
+                ventanas.append((a["desde"], fin))
+            self._pendientes, self._actual = [], None
+        salida = []
+        for d, h in ventanas:
+            if h > d:
+                salida += self._trocear(d, h)
+        return salida
 
     def listos(self, ahora):
         """Ventanas (desde, hasta) que ya se pueden armar."""
@@ -1186,24 +1223,35 @@ class ArmadorClips(threading.Thread):
     """Hilo que arma los clips cuando el planificador los da por listos."""
 
     def __init__(self, titulo, cfg, carpeta, planificador, parar, armar=armar_clip,
-                 estado=None):
+                 estado=None, esperar_buffer=None):
         super().__init__(name=f"{titulo}-clips", daemon=True)
         self.estado = estado
+        self.esperar_buffer = esperar_buffer
         self.titulo, self.carpeta = titulo, carpeta
         self.destino = os.path.expanduser(cfg["CLIPS_DIR"])
         self.planificador, self.parar, self._armar = planificador, parar, armar
 
+    def _armar_ventanas(self, ventanas, al_parar=False):
+        for desde, hasta in ventanas:
+            ruta = self._armar(self.titulo, self.carpeta, desde, hasta, self.destino)
+            if ruta:
+                if self.estado is not None:
+                    self.estado.ultimo_clip = time.time()
+                mb = os.path.getsize(ruta) / 1e6
+                nota = ", al detener el servicio" if al_parar else ""
+                print(f"[{self.titulo}] clip guardado: {ruta} "
+                      f"({hasta - desde:.0f} s, {mb:.1f} MB{nota})", file=sys.stderr,
+                      flush=True)
+
     def run(self):
         while not self.parar.wait(1):
-            for desde, hasta in self.planificador.listos(time.time()):
-                ruta = self._armar(self.titulo, self.carpeta, desde, hasta, self.destino)
-                if ruta:
-                    if self.estado is not None:
-                        self.estado.ultimo_clip = time.time()
-                    mb = os.path.getsize(ruta) / 1e6
-                    print(f"[{self.titulo}] clip guardado: {ruta} "
-                          f"({hasta - desde:.0f} s, {mb:.1f} MB)", file=sys.stderr,
-                          flush=True)
+            self._armar_ventanas(self.planificador.listos(time.time()))
+        # Al parar: no perder el evento en curso ni los que esperaban su post-roll.
+        ventanas = self.planificador.vaciar(time.time())
+        if ventanas:
+            if self.esperar_buffer is not None:
+                self.esperar_buffer()        # que ffmpeg cierre el último segmento
+            self._armar_ventanas(ventanas, al_parar=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1629,6 +1677,7 @@ def ejecutar_servicio(cfg, camaras, buffer=True, detector=True, depurar=False):
     for senal in (signal.SIGINT, signal.SIGTERM):
         signal.signal(senal, lambda *_: parar.set())
     hilos = []
+    armadores = []
     for titulo, ip in camaras.items():
         auth = ContadorAuth()
         piezas = []
@@ -1654,8 +1703,7 @@ def ejecutar_servicio(cfg, camaras, buffer=True, detector=True, depurar=False):
                 estado = EstadoCamara()
                 armador = ArmadorClips(titulo, cfg, piezas[0].carpeta, plan, parar,
                                        estado=estado)
-                armador.start()
-                hilos.append(armador)
+                armadores.append((armador, piezas[0]))
                 if cfg["NO_CLIPS_ALERT_HOURS"] > 0:
                     vigilante = VigilanteClips(titulo, cfg["NO_CLIPS_ALERT_HOURS"],
                                                estado, parar)
@@ -1666,6 +1714,11 @@ def ejecutar_servicio(cfg, camaras, buffer=True, detector=True, depurar=False):
                                  name=f"{titulo}-{pieza.etiqueta}", daemon=True)
             h.start()
             hilos.append(h)
+            pieza.hilo = h
+    for armador, buffer_cam in armadores:
+        armador.esperar_buffer = lambda h=buffer_cam.hilo: h.join(timeout=10)
+        armador.start()
+        hilos.append(armador)
     if buffer and detector and not depurar:
         subidor = SubidorDrive(cfg, parar)
         subidor.start()
@@ -1676,8 +1729,11 @@ def ejecutar_servicio(cfg, camaras, buffer=True, detector=True, depurar=False):
     while not parar.is_set() and any(h.is_alive() for h in hilos):
         parar.wait(1)
     parar.set()
+    # Plazo común para terminar (la unidad systemd da 30 s): los armadores
+    # todavía tienen que guardar el clip del evento que estuviera en curso.
+    limite = time.time() + 25
     for h in hilos:
-        h.join(timeout=10)
+        h.join(timeout=max(0.1, limite - time.time()))
     return 0
 
 

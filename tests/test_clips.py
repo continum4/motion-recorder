@@ -82,6 +82,47 @@ class PlanificadorTest(unittest.TestCase):
         self.assertEqual(p.listos(1000), [(90, 125)])
 
 
+class RecorteTest(unittest.TestCase):
+    def test_inicio_con_margen_y_duracion(self):
+        self.assertEqual(mr.recorte(100, 115, 140), (14.0, 26.0))
+
+    def test_ventana_antes_del_buffer(self):
+        # el buffer empieza después de lo pedido: se usa desde su inicio
+        self.assertEqual(mr.recorte(100, 90, 130), (0.0, 30.0))
+
+    def test_duracion_minima(self):
+        self.assertEqual(mr.recorte(100, 150, 140)[1], 1.0)
+
+
+class VaciarTest(unittest.TestCase):
+    def test_evento_en_curso_se_corta_en_ahora(self):
+        p = plan()
+        p.evento("inicio", 100)
+        self.assertEqual(p.vaciar(130), [(90, 130)])
+        self.assertEqual(p.vaciar(200), [])               # queda vacío
+
+    def test_evento_cerrado_esperando_su_post_roll(self):
+        p = plan()
+        p.evento("inicio", 100)
+        p.evento("fin", 110)
+        self.assertEqual(p.vaciar(118), [(90, 118)])      # post-roll hasta 125, cortado
+
+    def test_pendientes_y_actual(self):
+        p = plan()
+        p.evento("inicio", 100)
+        p.evento("fin", 110)
+        p.evento("inicio", 200)                           # cierra el anterior
+        self.assertEqual(p.vaciar(205), [(90, 125), (190, 205)])
+
+    def test_evento_largo_se_trocea(self):
+        p = plan(maximo=50)
+        p.evento("inicio", 100)
+        self.assertEqual(p.vaciar(200), [(90, 140), (140, 190), (190, 200)])
+
+    def test_sin_eventos(self):
+        self.assertEqual(plan().vaciar(100), [])
+
+
 class SeleccionTest(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
@@ -139,7 +180,8 @@ class ArmadoRealTest(unittest.TestCase):
         r = subprocess.run(
             ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=10",
              "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=8000", "-t", "30",
-             "-c:v", "libx264", "-g", "100", "-force_key_frames", "expr:gte(t,n_forced*10)",
+             # fotogramas clave cada 2 s, como las cámaras Tapo
+             "-c:v", "libx264", "-g", "20", "-force_key_frames", "expr:gte(t,n_forced*2)",
              "-c:a", "aac", "-f", "segment", "-segment_time", "10",
              "-segment_format", "mpegts", os.path.join(crudo, "s%d.ts")],
             capture_output=True, text=True)
@@ -160,8 +202,21 @@ class ArmadoRealTest(unittest.TestCase):
         self.assertEqual(os.path.basename(ruta), "Sala_20250101_120005.mp4")
         dur, flujos = duracion_y_flujos(ruta)
         self.assertEqual(flujos, ["aac", "h264"])
-        self.assertAlmostEqual(dur, 20, delta=1.5)  # segmentos de 0-10 y 10-20
+        # recortado: de 5 - 1 s de margen a 15 (antes, segmentos enteros: 20 s)
+        self.assertAlmostEqual(dur, 11, delta=0.6)
         self.assertEqual(os.listdir(self.salida), ["Sala_20250101_120005.mp4"])
+
+    def test_recorte_a_mitad_de_segmento(self):
+        ruta = mr.armar_clip("Sala", self.buffer, self.t0 + 13, self.t0 + 24, self.salida)
+        dur, flujos = duracion_y_flujos(ruta)
+        self.assertEqual(flujos, ["aac", "h264"])
+        self.assertAlmostEqual(dur, 12, delta=0.6)    # de 12 a 24
+
+    def test_primer_fotograma_decodifica(self):
+        ruta = mr.armar_clip("Sala", self.buffer, self.t0 + 13, self.t0 + 24, self.salida)
+        r = subprocess.run(["ffmpeg", "-v", "error", "-i", ruta, "-frames:v", "3", "-f", "null", "-"],
+                           capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stderr.strip()), (0, ""))
 
     def test_nombre_repetido_no_sobrescribe(self):
         a = mr.armar_clip("Sala", self.buffer, self.t0, self.t0 + 5, self.salida)
@@ -196,6 +251,39 @@ class ArmadorHiloTest(unittest.TestCase):
         self.assertEqual(len(llamadas), 1)
         self.assertEqual(llamadas[0][0], "Sala")
         self.assertFalse(a.is_alive())
+
+
+class ArmadorAlPararTest(unittest.TestCase):
+    def test_guarda_el_evento_en_curso_al_parar(self):
+        llamadas, orden = [], []
+        p = mr.PlanificadorClips(10, 15, 120, 20)
+        ahora = time.time()
+        p.evento("inicio", ahora - 5)                     # movimiento todavía en curso
+        parar = threading.Event()
+        a = mr.ArmadorClips("Sala", {"CLIPS_DIR": "/tmp/x"}, "/tmp/b", p, parar,
+                            armar=lambda *args: (orden.append("armar"), llamadas.append(args))[1] and None,
+                            esperar_buffer=lambda: orden.append("buffer"))
+        a.start()
+        time.sleep(1.2)
+        self.assertEqual(llamadas, [])                    # en marcha: aún no
+        parar.set()
+        a.join(5)
+        self.assertFalse(a.is_alive())
+        self.assertEqual(orden, ["buffer", "armar"])      # primero espera a ffmpeg
+        desde, hasta = llamadas[0][2], llamadas[0][3]
+        self.assertAlmostEqual(desde, ahora - 15, delta=0.01)
+        self.assertAlmostEqual(hasta, time.time(), delta=3)
+
+    def test_sin_nada_pendiente_no_espera_al_buffer(self):
+        esperado = []
+        parar = threading.Event()
+        a = mr.ArmadorClips("Sala", {"CLIPS_DIR": "/tmp/x"}, "/tmp/b",
+                            mr.PlanificadorClips(10, 15, 120, 20), parar,
+                            armar=lambda *a: None, esperar_buffer=lambda: esperado.append(1))
+        a.start()
+        parar.set()
+        a.join(5)
+        self.assertEqual(esperado, [])
 
 
 class ConfigClipsTest(unittest.TestCase):
