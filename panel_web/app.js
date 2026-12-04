@@ -124,6 +124,8 @@ function mostrarVista() {
     x.setAttribute("aria-current", activa ? "page" : "false");
   });
   document.querySelectorAll(".vista").forEach((v) => v.classList.toggle("oculta", v.id !== `vista-${vista}`));
+  // El video no debe seguir sonando en una pestaña que no se ve.
+  if (vista !== "clips") $("#video").pause();
   if (vista === "clips" && !estado.clips.length) cargarClips();
 }
 
