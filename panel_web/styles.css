@@ -30,6 +30,8 @@ button:hover { border-color: var(--acento); }
 button.principal { background: var(--acento); color: #fff; border-color: var(--acento); }
 button.peligro { color: var(--alerta); border-color: #fca5a5; }
 button.peligro:hover { background: #fee2e2; border-color: var(--alerta); }
+#lista-clips .derecha { display: flex; gap: .6rem; align-items: center; }
+#lista-clips button.borrar { padding: .2rem .35rem; line-height: 0; display: inline-flex; }
 #mensaje-clips { font-size: .85rem; }
 #mensaje-clips.error { color: var(--alerta); }
 #mensaje-clips.ok { color: var(--ok); }

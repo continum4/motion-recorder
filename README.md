@@ -122,7 +122,7 @@ Panel local (solo `127.0.0.1`) con dos vistas:
   sobre la imagen de la cámara y la lista de eventos de las últimas 24 h con su
   nivel máximo. "Guardar" valida y escribe `recorder.conf` y reinicia el servicio.
 - **Clips en Drive:** los clips por cámara y día, con reproducción en el
-  navegador, descarga y borrado (un clip o todos los que muestre el filtro).
+  navegador, descarga y borrado de clips uno por uno.
   El borrado manual los manda a la papelera de Drive, donde se pueden recuperar
   durante 30 días; el espacio se libera cuando Google vacía la papelera.
 

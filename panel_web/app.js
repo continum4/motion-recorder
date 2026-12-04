@@ -37,8 +37,7 @@ document.addEventListener("DOMContentLoaded", () => {
   $("#actualizar-clips").addEventListener("click", () => cargarClips(true));
   $("#filtro-camara").addEventListener("change", pintarClips);
   $("#filtro-dia").addEventListener("change", pintarClips);
-  $("#borrar-visibles").addEventListener("click", () => borrarClips(clipsVisibles()));
-  $("#video-borrar").addEventListener("click", () => estado.clipActual && borrarClips([estado.clipActual]));
+  $("#video-borrar").addEventListener("click", () => estado.clipActual && borrarClip(estado.clipActual));
   iniciar();
 });
 
@@ -391,9 +390,7 @@ function pintarClips() {
   lista.replaceChildren();
   let diaActual = null;
   const visibles = clipsVisibles();
-  const boton = $("#borrar-visibles");
-  boton.textContent = `Eliminar los ${visibles.length} visibles`;
-  boton.disabled = !visibles.length;
+
   for (const c of visibles) {
     if (c.fecha !== diaActual) {
       diaActual = c.fecha;
@@ -410,7 +407,16 @@ function pintarClips() {
     der.className = "detalle";
     const vence = c.vence_en_h < 24 ? ` · vence en ${Math.max(0, Math.round(c.vence_en_h))} h` : "";
     der.textContent = `${(c.bytes / 1e6).toFixed(1)} MB${vence}`;
-    li.append(izq, der);
+    const borrar = document.createElement("button");
+    borrar.className = "borrar peligro";
+    borrar.title = "Eliminar (a la papelera de Drive)";
+    borrar.setAttribute("aria-label", `Eliminar el clip ${c.camara} ${c.fecha} ${c.hora}`);
+    borrar.appendChild(iconoPapelera());
+    borrar.addEventListener("click", (ev) => { ev.stopPropagation(); borrarClip(c, borrar); });
+    const derecha = document.createElement("span");
+    derecha.className = "derecha";
+    derecha.append(der, borrar);
+    li.append(izq, derecha);
     li.addEventListener("click", () => reproducir(c, li));
     lista.appendChild(li);
   }
@@ -428,22 +434,36 @@ function mensajeClips(texto, tipo = "") {
   m.className = tipo;
 }
 
-async function borrarClips(clips) {
-  if (!clips.length) return;
-  const cam = $("#filtro-camara").value || "todas las cámaras";
-  const dia = $("#filtro-dia").value || "todos los días";
-  const texto = clips.length === 1
-    ? `¿Enviar a la papelera de Drive el clip ${clips[0].camara} ${clips[0].fecha} ${clips[0].hora}?`
-    : `¿Enviar a la papelera de Drive ${clips.length} clips (${cam}, ${dia})?`;
-  if (!confirm(`${texto}\n\nSe pueden recuperar desde la papelera de Drive durante 30 días.`)) return;
-  const botones = [$("#borrar-visibles"), $("#video-borrar")];
+// Icono de papelera (SVG en línea, sin archivos ni estilos externos).
+function iconoPapelera() {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "16");
+  svg.setAttribute("height", "16");
+  svg.setAttribute("aria-hidden", "true");
+  for (const d of ["M3 6h18", "M8 6V4h8v2", "M6 6l1 14h10l1-14", "M10 10v7", "M14 10v7"]) {
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", d);
+    p.setAttribute("fill", "none");
+    p.setAttribute("stroke", "currentColor");
+    p.setAttribute("stroke-width", "2");
+    p.setAttribute("stroke-linecap", "round");
+    p.setAttribute("stroke-linejoin", "round");
+    svg.appendChild(p);
+  }
+  return svg;
+}
+
+async function borrarClip(clip, boton) {
+  if (!confirm(`¿Enviar a la papelera de Drive el clip ${clip.camara} ${clip.fecha} ${clip.hora}?\n\n` +
+               "Se puede recuperar desde la papelera de Drive durante 30 días.")) return;
+  const botones = [$("#video-borrar"), boton].filter(Boolean);
   botones.forEach((b) => { b.disabled = true; });
-  mensajeClips(`Eliminando ${clips.length}…`);
+  mensajeClips("Eliminando…");
   try {
-    const r = await api("/api/clips/borrar", {
-      method: "POST", body: JSON.stringify({ rutas: clips.map((c) => c.ruta) }),
-    });
-    if (estado.clipActual && r.borrados.includes(estado.clipActual.ruta)) {
+    const r = await api("/api/clips/borrar", { method: "POST", body: JSON.stringify({ rutas: [clip.ruta] }) });
+    if (estado.clipActual && estado.clipActual.ruta === clip.ruta) {
       const v = $("#video");
       v.removeAttribute("src");
       v.load();
@@ -452,14 +472,13 @@ async function borrarClips(clips) {
       $("#video-descargar").classList.add("oculta");
       $("#video-borrar").classList.add("oculta");
     }
-    const extra = r.rechazados.length ? ` (${r.rechazados.length} ya no estaban)` : "";
-    mensajeClips(`${r.borrados.length} enviados a la papelera${extra}.`, "ok");
-    await cargarClips(true);
+    mensajeClips(r.borrados.length ? "Clip enviado a la papelera." : "El clip ya no estaba en Drive.", "ok");
+    estado.clips = estado.clips.filter((c) => c.ruta !== clip.ruta);
+    pintarClips();
   } catch (e) {
-    mensajeClips(`No se eliminaron: ${e.message}`, "error");
+    mensajeClips(`No se eliminó: ${e.message}`, "error");
   } finally {
     botones.forEach((b) => { b.disabled = false; });
-    pintarClips();
   }
 }
 
