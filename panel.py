@@ -30,7 +30,7 @@ import motion_recorder as mr
 
 RAIZ = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(RAIZ, "panel_web")
-ESTATICOS = {"index.html", "app.js", "tema.js", "styles.css"}
+ESTATICOS = {"index.html", "app.js", "tema.js", "styles.css", "favicon.svg"}
 COOKIE = "mr_panel"
 SERVICIO = "motion-recorder"
 CACHE_CLIPS = 30        # s

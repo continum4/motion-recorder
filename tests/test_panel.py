@@ -207,7 +207,7 @@ class ServidorTest(unittest.TestCase):
         self.assertEqual(r.status, 421)
 
     def test_estaticos_solo_lista_cerrada(self):
-        for nombre in ("app.js", "tema.js", "styles.css"):
+        for nombre in ("app.js", "tema.js", "styles.css", "favicon.svg"):
             self.assertEqual(self.pedir("GET", f"/static/{nombre}")[0].status, 200, nombre)
         for ruta in ("/static/../panel.py", "/static/panel.py", "/static/%2e%2e/panel.py"):
             self.assertEqual(self.pedir("GET", ruta)[0].status, 404, ruta)
